@@ -1,6 +1,11 @@
 # Atrioly · Wanatring
 [简体中文文档](./README-zh.md)
 
+## Deployment recovery update
+
+See the [Linux service guide](deploy/README.md) for lightweight service deployment,
+resource limits, persistent reply routing, media support and current limitations.
+
 ## Introduction
 
 Atrioly · Wanatring is a self-hosted Telegram bot system designed for real operational scenarios rather than demo scripts. It integrates group radar detection, private message forwarding, owner task assistance, and runtime AI Provider switching into a unified Telegram console.

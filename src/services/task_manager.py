@@ -5,11 +5,12 @@ from datetime import datetime
 from typing import List, Dict
 
 from src.services.scheduler import scheduler_service
+from src.config import settings
 
 log = logging.getLogger(__name__)
 
 # 与其他 JSON 存储保持风格一致
-DB_FILE = "/app/data/tasks.json"
+DB_FILE = str(settings.data_path / "tasks.json")
 
 
 class TaskManager:
@@ -110,13 +111,15 @@ class TaskManager:
         """
         进程重启后，把未来的 reminder 重新挂载一遍。
         """
-        now = datetime.now()
+        now = datetime.now(tz=scheduler_service.scheduler.timezone)
         count = 0
         for r in self.data.get("reminder", []):
             try:
                 if not r.get("datetime"):
                     continue
                 event_time = datetime.fromisoformat(r["datetime"])
+                if event_time.tzinfo is None:
+                    event_time = scheduler_service.scheduler.timezone.localize(event_time) if hasattr(scheduler_service.scheduler.timezone, "localize") else event_time.replace(tzinfo=scheduler_service.scheduler.timezone)
                 # scheduler 内部会自己减 15 分钟，这里只看事件是否仍在未来
                 if event_time > now:
                     scheduler_service.schedule_reminder(r)

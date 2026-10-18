@@ -18,12 +18,14 @@ class SchedulerService:
         self.scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
         self.context_app = None
         self.started = False
+        self.loop = None
 
     def start(self, app):
         """
         由 main.py 调用，传入 PTB Application 以便内部发送消息。
         """
         self.context_app = app
+        self.loop = asyncio.get_running_loop()
         if self.started:
             log.info("⏰ Scheduler already started, skip.")
             return
@@ -39,6 +41,11 @@ class SchedulerService:
         self.scheduler.start()
         self.started = True
         log.info("⏰ Scheduler started (Asia/Shanghai).")
+
+    def stop(self):
+        if self.started:
+            self.scheduler.shutdown(wait=False)
+            self.started = False
 
     # ---------- Reminder 管理 ----------
 
@@ -63,6 +70,9 @@ class SchedulerService:
 
         # 提前 15 分钟提醒
         run_dt = event_dt - datetime.timedelta(minutes=15)
+        if run_dt.tzinfo is None:
+            tz = self.scheduler.timezone
+            run_dt = tz.localize(run_dt) if hasattr(tz, "localize") else run_dt.replace(tzinfo=tz)
         now = datetime.datetime.now(tz=self.scheduler.timezone)
 
         # 如果提前 15 分钟已经过去，就直接跳过（或者你想也可以设为立即提醒）
@@ -107,14 +117,12 @@ class SchedulerService:
     # ---------- 内部工具：在独立事件循环中跑协程 ----------
 
     def _run_coro(self, coro):
-        try:
-            asyncio.run(coro)
-        except RuntimeError:
-            # 如果已有 loop，在新的 loop 中跑
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(coro)
-            loop.close()
+        if self.loop is None or self.loop.is_closed():
+            coro.close()
+            return
+        # PTB's HTTP client belongs to the application's loop.
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        future.result(timeout=90)
 
     # ---------- 具体 Job 回调 ----------
 

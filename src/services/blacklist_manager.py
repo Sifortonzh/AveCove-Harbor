@@ -2,9 +2,10 @@ import json
 import os
 import logging
 from typing import Dict
+from src.config import settings
 
 log = logging.getLogger(__name__)
-DB_FILE = "/app/data/blacklist.json"
+DB_FILE = str(settings.data_path / settings.BLACKLIST_DB_FILE)
 
 class BlacklistManager:
 	def __init__(self):

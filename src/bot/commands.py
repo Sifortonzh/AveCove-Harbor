@@ -35,20 +35,23 @@ async def safe_reply(
     text: str,
     parse_mode: str | None = ParseMode.MARKDOWN,
     **kwargs: Any,
-) -> None:
+) -> bool:
     """Reply to a command safely without allowing Telegram formatting errors to crash handlers."""
     message = update.effective_message
     if not message:
-        return
+        return False
 
     try:
         await message.reply_text(text, parse_mode=parse_mode, **kwargs)
+        return True
     except Exception as error:  # noqa: BLE001 - command replies should degrade gracefully
         log.warning("Markdown/HTML reply failed, retrying as plain text: %s", error)
         try:
             await message.reply_text(text, parse_mode=None, **kwargs)
+            return True
         except Exception as fallback_error:  # noqa: BLE001
             log.error("Failed to send command reply: %s", fallback_error, exc_info=fallback_error)
+            return False
 
 
 def current_user_id(update: Update) -> int | None:
@@ -411,7 +414,8 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await safe_reply(update, "🏓 Pong! System operational.")
+    if await safe_reply(update, "🏓 Pong! System operational."):
+        log.info("Health reply delivered update_id=%s user_id=%s", update.update_id, current_user_id(update))
 
 
 async def cmd_ai_provider(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -16,9 +16,12 @@ from src.services.private_threads import private_threads
 from src.services.spam_events import spam_events
 from src.services.state_manager import state_manager
 from src.services.task_manager import task_manager  # NEW
+from src.services.rate_limit import WindowLimiter
 
 # Setup Logger
 log = logging.getLogger(__name__)
+_public_per_user = WindowLimiter(settings.PUBLIC_MESSAGES_PER_MINUTE, 60)
+_public_total = WindowLimiter(settings.PUBLIC_TOTAL_PER_MINUTE, 60)
 
 
 def _safe_original_message_link(msg) -> str | None:
@@ -404,6 +407,10 @@ async def gatekeeper_middleware(update: Update, context: ContextTypes.DEFAULT_TY
         if msg and chat and getattr(chat, "type", "") in {"group", "supergroup"}:
             await _try_delete_message(msg)
         raise ApplicationHandlerStop
+    if user and not settings.is_owner(user.id):
+        if not _public_per_user.allow(user.id) or not _public_total.allow():
+            # Silently drop excess traffic to avoid amplifying a flood.
+            raise ApplicationHandlerStop
 
 
 async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -691,8 +698,8 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
                 message_id=msg.message_id,
             )
             # 注册回复桥接
-            state_manager.register_forward(header_msg.message_id, user.id)
-            state_manager.register_forward(fwd_msg.message_id, user.id)
+            state_manager.register_forward(header_msg.message_id, user.id, admin_chat_id=admin_id)
+            state_manager.register_forward(fwd_msg.message_id, user.id, admin_chat_id=admin_id)
             private_threads.add_or_update(
                 user_id=user.id,
                 user_name=user.full_name or "Unknown",
@@ -740,14 +747,14 @@ async def handle_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     # 3. 查找原始发送者
-    original_user_id = state_manager.get_original_sender(msg.reply_to_message.message_id)
+    original_user_id = state_manager.get_original_sender(msg.reply_to_message.message_id, admin_chat_id=update.effective_chat.id)
     if not original_user_id:
         await msg.reply_text("⚠️ 这条消息没有关联到有效的私聊用户，无法转发。")
         return
 
     # 4. 回发给原始用户
     try:
-        await context.bot.send_message(chat_id=original_user_id, text=msg.text)
+        await context.bot.copy_message(chat_id=original_user_id, from_chat_id=msg.chat_id, message_id=msg.message_id)
         await msg.reply_text("✅ 回复已送达给用户。")
     except Exception as e:
         log.error("Failed to relay owner reply to user_id=%s: %s", original_user_id, e, exc_info=e)

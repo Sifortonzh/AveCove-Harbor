@@ -15,6 +15,7 @@ from openai import OpenAI
 
 from src.config import settings
 from src.services import ai_runtime
+from src.services.rate_limit import WindowLimiter
 
 log = logging.getLogger(__name__)
 
@@ -97,6 +98,13 @@ class AIAgent:
         self._cache: dict[str, tuple[float, Any]] = {}
         self._openai_like_clients: dict[str, OpenAI] = {}
         self._anthropic_clients: dict[str, Anthropic] = {}
+        self._request_budget = WindowLimiter(settings.AI_MAX_REQUESTS_PER_HOUR, 3600)
+
+    async def _request(self, method, **kwargs):
+        if not self._request_budget.allow():
+            raise RuntimeError("Hourly AI request limit reached; forwarding remains available")
+        # Synchronous SDKs must not block Telegram polling and reminders.
+        return await asyncio.to_thread(method, **kwargs)
 
     # ========== Common Helper ==========
 
@@ -241,7 +249,7 @@ class AIAgent:
                     anthropic_client = self._get_anthropic_client(provider)
                     if not anthropic_client:
                         return {"error": "Anthropic API key not configured"}
-                    response = anthropic_client.messages.create(
+                    response = await self._request(anthropic_client.messages.create,
                         model=model_name,
                         max_tokens=1200,
                         temperature=settings.AI_TEMPERATURE,
@@ -261,8 +269,9 @@ class AIAgent:
                     openai_client = self._get_openai_like_client(provider)
                     if not openai_client:
                         return {"error": "AI provider credentials not configured"}
-                    response = openai_client.chat.completions.create(
+                    response = await self._request(openai_client.chat.completions.create,
                         model=model_name,
+                        max_tokens=1200,
                         messages=[
                             {"role": "system", "content": system_prompt},
                             {"role": "user", "content": safe_user_text},
@@ -464,7 +473,7 @@ class AIAgent:
                         anthropic_client = self._get_anthropic_client(provider)
                         if not anthropic_client:
                             break
-                        response = anthropic_client.messages.create(
+                        response = await self._request(anthropic_client.messages.create,
                             model=model_name,
                             max_tokens=max_tokens,
                             temperature=settings.AI_TEMPERATURE,
@@ -478,8 +487,9 @@ class AIAgent:
                         openai_client = self._get_openai_like_client(provider)
                         if not openai_client:
                             break
-                        response = openai_client.chat.completions.create(
+                        response = await self._request(openai_client.chat.completions.create,
                             model=model_name,
+                            max_tokens=max_tokens,
                             temperature=settings.AI_TEMPERATURE,
                             messages=[
                                 {"role": "system", "content": system_prompt},
@@ -914,8 +924,9 @@ class AIAgent:
         retries = max(0, settings.AI_RETRY_TIMES)
         for attempt in range(retries + 1):
             try:
-                response = openai_client.chat.completions.create(
+                response = await self._request(openai_client.chat.completions.create,
                     model=self._model_for_task("vision", provider=selected_provider),
+                    max_tokens=1200,
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_content},

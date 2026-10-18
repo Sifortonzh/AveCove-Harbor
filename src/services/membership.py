@@ -3,7 +3,9 @@ import os
 from datetime import datetime, timedelta
 from typing import List, Dict
 
-DB_FILE = "/app/data/memberships.json"
+from src.config import settings
+
+DB_FILE = str(settings.data_path / settings.MEMBERSHIP_DB_FILE)
 
 class MembershipManager:
 	def __init__(self):

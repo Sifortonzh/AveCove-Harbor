@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import sys
-import traceback
 from typing import Any
 
 from telegram import Update
@@ -70,9 +69,7 @@ def mask_secret(value: str | None, visible: int = 4) -> str:
     """Return a safe preview for secret values used in diagnostics."""
     if not value:
         return "missing"
-    if len(value) <= visible * 2:
-        return "configured"
-    return f"{value[:visible]}…{value[-visible:]}"
+    return "configured"
 
 
 def log_startup_summary() -> None:
@@ -111,10 +108,8 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
     """Catch unhandled handler errors so one bad message cannot crash the bot."""
     error = context.error
 
-    if isinstance(error, TelegramError):
-        log.warning("Telegram API error: %s", error, exc_info=error)
-    else:
-        log.error("Unhandled bot error: %s", error, exc_info=error)
+    # Exception messages can include request URLs, credentials or user content.
+    log.error("Unhandled bot error type=%s", type(error).__name__)
 
     # Try to notify owners, but never let notification failure cascade.
     if not settings.OWNER_IDS:
@@ -124,15 +119,11 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
     if isinstance(update, Update):
         update_info = f"update_id={update.update_id}"
 
-    tb = "".join(traceback.format_exception(type(error), error, error.__traceback__)) if error else "No traceback"
-    if len(tb) > 3000:
-        tb = tb[:3000] + "\n… traceback truncated"
-
     message = (
         "🚨 <b>Atrioly Bot Error</b>\n"
         f"<b>Update:</b> <code>{update_info}</code>\n"
         f"<b>Error:</b> <code>{type(error).__name__ if error else 'UnknownError'}</code>\n"
-        f"<pre>{tb}</pre>"
+        "请检查服务日志；消息内容和密钥不会包含在此通知中。"
     )
 
     for owner_id in settings.OWNER_IDS:
@@ -178,7 +169,8 @@ def register_message_handlers(application: Application[Any, Any, Any, Any, Any, 
     # then the bot sends the reply back to the original user.
     application.add_handler(
         MessageHandler(
-            filters.ChatType.PRIVATE & filters.REPLY & filters.TEXT,
+            filters.ChatType.PRIVATE & filters.REPLY & filters.User(user_id=list(settings.OWNER_IDS))
+            & (filters.TEXT | filters.PHOTO | filters.Document.ALL | filters.VIDEO | filters.AUDIO | filters.VOICE | filters.Sticker.ALL | filters.ANIMATION | filters.VIDEO_NOTE),
             handle_admin_reply,
         )
     )
@@ -187,7 +179,8 @@ def register_message_handlers(application: Application[Any, Any, Any, Any, Any, 
     # forwarding, or owner secretary mode depending on handlers.py.
     application.add_handler(
         MessageHandler(
-            filters.ChatType.PRIVATE & (filters.TEXT | filters.PHOTO),
+            filters.ChatType.PRIVATE & ~filters.COMMAND
+            & (filters.TEXT | filters.PHOTO | filters.Document.ALL | filters.VIDEO | filters.AUDIO | filters.VOICE | filters.Sticker.ALL | filters.ANIMATION | filters.VIDEO_NOTE),
             handle_private_message,
         )
     )
@@ -206,13 +199,16 @@ def build_application() -> Application[Any, Any, Any, Any, Any, Any]:
     builder = ApplicationBuilder().token(settings.TELEGRAM_BOT_TOKEN)
     if settings.telegram_proxy_url:
         request = HTTPXRequest(
-            proxy_url=settings.telegram_proxy_url,
+            proxy=settings.telegram_proxy_url,
             connect_timeout=10.0,
             read_timeout=30.0,
             write_timeout=30.0,
             pool_timeout=10.0,
         )
         builder = builder.request(request)
+        builder = builder.get_updates_request(HTTPXRequest(proxy=settings.telegram_proxy_url))
+
+    builder = builder.post_init(on_startup).post_shutdown(on_shutdown)
 
     application = builder.build()
 
@@ -233,6 +229,16 @@ def start_scheduler(application: Application[Any, Any, Any, Any, Any, Any]) -> N
         log.error("Failed to start scheduler service: %s", error, exc_info=error)
 
 
+async def on_startup(application) -> None:
+    start_scheduler(application)
+    from src.services.task_manager import task_manager
+    task_manager._reschedule_reminders()
+
+
+async def on_shutdown(application) -> None:
+    scheduler_service.stop()
+
+
 def main() -> None:
     """Entry point for Atrioly · Wanatring."""
     configure_logging()
@@ -243,7 +249,6 @@ def main() -> None:
     log_startup_summary()
 
     application = build_application()
-    start_scheduler(application)
 
     log.info("🟢 Atrioly · Wanatring Agent Online.")
     application.run_polling(

@@ -16,9 +16,13 @@ class StateManager:
     def __init__(self):
         # Persistent: Chat Modes (user_id -> "chat" | "forward")
         self.modes: Dict[str, str] = self._load_modes()
-        # Ephemeral: Reply Bridge (admin_msg_id -> original_user_id)
-        # 不持久化，重启后清空
-        self.reply_map: Dict[int, int] = {}
+        # Chat-scoped IDs prevent collisions across multiple owner chats.
+        self.bridge_file = settings.data_path / "reply_bridge.json"
+        try:
+            data = json.loads(self.bridge_file.read_text(encoding="utf-8"))
+            self.reply_map = data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            self.reply_map = {}
 
     # ---------- 持久化 Chat Mode ----------
 
@@ -54,13 +58,21 @@ class StateManager:
 
     # ---------- Reply Bridge 逻辑 ----------
 
-    def register_forward(self, admin_msg_id: int, original_user_id: int) -> None:
+    def register_forward(self, admin_msg_id: int, original_user_id: int, *, admin_chat_id: int) -> None:
         """记录：管理员这条转发消息对应的原始用户 ID。"""
-        self.reply_map[admin_msg_id] = original_user_id
+        key = f"{admin_chat_id}:{admin_msg_id}"
+        self.reply_map.pop(key, None)
+        self.reply_map[key] = original_user_id
+        while len(self.reply_map) > 10000:
+            self.reply_map.pop(next(iter(self.reply_map)))
+        self.bridge_file.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.bridge_file.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self.reply_map), encoding="utf-8")
+        temporary.replace(self.bridge_file)
 
-    def get_original_sender(self, admin_msg_id: int) -> Optional[int]:
+    def get_original_sender(self, admin_msg_id: int, *, admin_chat_id: int) -> Optional[int]:
         """根据管理员回复的那条消息 ID 找回原始用户。"""
-        return self.reply_map.get(admin_msg_id)
+        return self.reply_map.get(f"{admin_chat_id}:{admin_msg_id}")
 
 
 state_manager = StateManager()

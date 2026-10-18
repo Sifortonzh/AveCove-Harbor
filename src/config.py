@@ -58,11 +58,14 @@ class Settings(BaseSettings):
     AI_FAILOVER_FAST_ON_NETWORK_ERROR: bool = True
     AI_TEMPERATURE: float = 0.2
     AI_CACHE_TTL_SECONDS: int = 300
+    AI_MAX_REQUESTS_PER_HOUR: int = Field(default=120, ge=1)
 
     # Access Control & Routing
     OWNER_IDS: Set[int] = Field(default_factory=set)
     FORWARD_TO: List[int] = Field(default_factory=list)
     ADMIN_ONLY_AI_TEST: bool = True
+    PUBLIC_MESSAGES_PER_MINUTE: int = Field(default=6, ge=1)
+    PUBLIC_TOTAL_PER_MINUTE: int = Field(default=30, ge=1)
 
     # Feature Flags
     ENABLE_AUTO_BAN: bool = True

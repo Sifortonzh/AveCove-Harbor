@@ -3,6 +3,11 @@ Atrioly · A quiet interface for modern life.
 
 # Atrioly · Wanatring —— 认知的信号掮客
 
+## 部署恢复更新
+
+轻量服务部署、资源保护、重启后回复映射和附件支持，详见
+[Linux 服务部署说明](deploy/README-zh.md)。
+
 > *Wanatring* 是 **Atrioly / 序栖** 品牌下的 Telegram 自治代理。  
 > 它不仅仅是一个机器人，更是一位 **数字掮客（Digital Broker）**：负责过滤 Telegram 群组与私聊中的混沌噪声，提炼高价值信号，并为 Owner 提供一个轻量但完整的操作控制台。
 >

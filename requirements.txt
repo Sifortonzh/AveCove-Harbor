@@ -1,4 +1,4 @@
-python-telegram-bot>=20.0
+python-telegram-bot>=22.0,<23
 fastapi
 uvicorn
 jinja2
@@ -6,7 +6,7 @@ openai>=1.0
 anthropic>=0.40.0
 pydantic-settings
 python-dotenv
-apscheduler
+apscheduler>=3.11,<4
 dateparser
 pytz
 holidays
