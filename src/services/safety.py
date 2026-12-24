@@ -1,4 +1,5 @@
 import re
+import unicodedata
 
 
 class SafetyFilter:
@@ -48,8 +49,22 @@ class SafetyFilter:
     TELEGRAM_USERNAME_RE = re.compile(r"(?<![\w])@[A-Za-z0-9_]{3,32}\b")
     TELEGRAM_BOT_RE = re.compile(r"(?<![\w])@[A-Za-z0-9_]*bot\b", re.IGNORECASE)
 
+    SOLICITATION_RE = re.compile(
+        r"刷单|兼职.*(日结|赚钱)|日结.*兼职|贷款|下款|代充|低价.*(会员|充值)|扫码.*(领取|进群|添加)|"
+        r"加我(微信|qq|tg|telegram)|私聊我|联系客服|点击链接|点链接|进群领取|免费领取|"
+        r"约炮|裸聊|上门服务|外围|援交|"
+        r"earn money|make money fast|work from home.*earn|dm me|message me on|"
+        r"free (crypto|bitcoin|usdt|money)|double your (crypto|money|usdt)",
+        re.IGNORECASE,
+    )
+    SHORTENER_RE = re.compile(
+        r"(?i)\b(?:bit\.ly|tinyurl\.com|t\.co|is\.gd|cutt\.ly|rb\.gy|shorturl\.at|"
+        r"goo\.gl|ow\.ly|buff\.ly|s\.id|rebrand\.ly)/[^\s]+"
+    )
+    PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)")
+
     URL_TOKEN_RE = re.compile(
-        r"(?i)(https?://[^\s]+|www\.[^\s]+|\b[a-z0-9][a-z0-9-]{1,62}\.(?:com|net|org|cc|vip|top|xyz|icu|bet|fun|site|online|app|io|me|tv|club|cn)\b)",
+        r"(?i)(https?://[^\s]+|www\.[^\s]+|\b[a-z0-9][a-z0-9-]{1,62}\.(?:com|net|org|cc|vip|top|xyz|icu|bet|fun|site|online|app|io|me|tv|club|cn|ly|gd|at|gy)\b)",
         re.IGNORECASE,
     )
 
@@ -58,8 +73,24 @@ class SafetyFilter:
         return len(SafetyFilter.URL_TOKEN_RE.findall(text or ""))
 
     @staticmethod
+    def normalize_for_match(text: str) -> str:
+        """Collapse common obfuscation so keyword rules still fire.
+
+        Handles full-width forms, zero-width characters, and separators
+        sprinkled between characters (``博 彩``, ``t . me / x``,
+        ``注-册-送``). The original text is never modified for display.
+        """
+        value = unicodedata.normalize("NFKC", text or "")
+        value = re.sub(r"[\u200b-\u200f\ufeff\u00ad]", "", value)
+        # Join CJK characters separated by spaces/punctuation.
+        value = re.sub(r"(?<=[\u4e00-\u9fff])[\s·・._\-*~|/\\]+(?=[\u4e00-\u9fff])", "", value)
+        # Join dotted/slashed tokens: t . me / abc -> t.me/abc
+        value = re.sub(r"\s*([./])\s*", r"\1", value)
+        return value
+
+    @staticmethod
     def analyze_spam(text: str) -> dict:
-        original = text or ""
+        original = SafetyFilter.normalize_for_match(text or "")
         lowered = original.lower()
         score = 0
         signals: list[str] = []
@@ -78,6 +109,11 @@ class SafetyFilter:
         username_count = len(SafetyFilter.TELEGRAM_USERNAME_RE.findall(original))
         bot_username_count = len(SafetyFilter.TELEGRAM_BOT_RE.findall(original))
         free_count = len(re.findall(r"免费", original))
+        has_solicitation = bool(SafetyFilter.SOLICITATION_RE.search(original))
+        shortener_count = len(SafetyFilter.SHORTENER_RE.findall(original))
+        has_phone = bool(SafetyFilter.PHONE_RE.search(original))
+        repeated_char = bool(re.search(r"(.)\1{7,}", original))
+        emoji_count = len(re.findall(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", original))
 
         def add(points: int, signal: str, reason: str) -> None:
             nonlocal score
@@ -117,10 +153,23 @@ class SafetyFilter:
             add(2, "multi_url", "multiple links")
         if free_count >= 3:
             add(3, "repeated_free", "repeated free promotion")
+        if has_solicitation:
+            add(4, "solicitation", "solicitation / off-platform contact bait")
+        if shortener_count:
+            add(3, "url_shortener", "shortened link hides destination")
+        if has_phone:
+            add(2, "phone_number", "phone number in message")
+        if repeated_char:
+            add(2, "repeated_characters", "repeated-character flooding")
+        if emoji_count >= 12:
+            add(2, "emoji_flood", "emoji flooding")
 
         has_any_gambling_promo = any(
             [has_gambling, has_registration_promo, has_betting, has_ad_promo, has_suspicious_finance]
         )
+        if has_solicitation and (url_count or t_me_count or username_count or shortener_count):
+            add(3, "solicitation_link_combo", "solicitation + link/contact handle")
+            high_confidence = True
 
         high_confidence = False
         if has_any_gambling_promo and url_count >= 2:
@@ -150,6 +199,10 @@ class SafetyFilter:
 
         return {
             "is_spam": is_spam,
+            # Tier lets callers quarantine borderline content for owner
+            # review instead of forwarding it immediately.
+            "tier": "drop" if is_spam else ("quarantine" if score >= 4 else "allow"),
+            "url_count": url_count,
             "action": "drop" if is_spam else "ignore",
             "reason": "heuristic: " + "; ".join(reasons) if is_spam and reasons else None,
             "score": score,

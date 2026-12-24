@@ -642,8 +642,9 @@ class AIAgent:
             elif normalized["action"] == "ignore":
                 normalized["action"] = "warn"
         elif normalized["is_membership"]:
-            if normalized["confidence"] < settings.MIN_CONFIDENCE_TO_FORWARD:
-                normalized["confidence"] = max(float(normalized["confidence"]), 0.70)
+            # Do not inflate confidence: the radar gate compares it
+            # against MIN_CONFIDENCE_TO_FORWARD, so boosting here would
+            # silently forward low-confidence (often spammy) offers.
             if normalized["risk_score"] >= settings.HIGH_RISK_THRESHOLD:
                 normalized["action"] = "warn"
             else:

@@ -26,7 +26,7 @@ Wanatring is intended to be a compact personal operations layer: it watches nois
 - OpenAI-first Fast Fallback: OpenAI remains the default provider; if the current server environment cannot reach it, the same request quickly falls back to DeepSeek.
 - Chinese Spam Heuristics: obvious gambling, registration-bonus, promo, and multi-link ads are blocked before AI analysis.
 - Admin Report Card 2.0: group membership radar alerts are forwarded as actionable cards with sender links and owner controls.
-- Private Service Desk 2.0: non-owner private messages are always routed into the forwarding service desk flow and receive a warmer delivery confirmation.
+- Private Service Desk 2.0: non-owner private messages are routed into the forwarding service desk flow after passing the anti-harassment guard below.
 - Owner Permission Boundary: sensitive operations are restricted to configured owner IDs.
 
 ## Architecture Overview
@@ -151,11 +151,13 @@ If no override exists, the system automatically uses `.env` defaults.
 Wanatring can serve as a private-message service desk for non-owner users.
 
 1. A non-owner user sends a private message to the bot.
-2. Wanatring always routes that user into the **Forward / Service Desk** flow, regardless of any previously stored chat mode.
-3. The bot analyzes, categorizes, or summarizes the message and forwards a private admin card to the owner.
-4. The sender receives a warm delivery confirmation instead of an automatic AI chat reply.
-5. The owner can reply to the forwarded message inside Telegram.
-6. Wanatring relays the owner reply back to the original user.
+2. **First-contact verification**: unknown users must answer a one-tap arithmetic check. Until then nothing is forwarded and no AI is called. Contacts known from before the guard existed are grandfathered.
+3. **Probation**: newly verified users can send plain text, but links, media and forwarded messages are quarantined for owner review until trusted (owner release/reply, `/trust <uid>`, or `PROBATION_CLEAN_MESSAGES_TO_TRUST` clean messages).
+4. **Score tiers**: heuristic spam score maps to allow / quarantine (`SPAM_QUARANTINE_SCORE`) / drop (`SPAM_DROP_SCORE`), with obfuscation-resistant matching, duplicate and cross-account campaign suppression, and per-user hourly quotas.
+5. Allowed messages are analyzed, categorized and forwarded as a private admin card; the sender receives a warm delivery confirmation.
+6. The owner can reply to the forwarded message; Wanatring relays it back and marks the sender trusted.
+
+Blocked and quarantined messages no longer alert the owner one by one. With the default `SPAM_ALERT_MODE=digest`, the owner gets a batched summary and can review items with `/quarantine` (release / ban / dismiss per item) and check interception counters with `/guardstats`. Set `SPAM_ALERT_MODE=immediate` for the legacy per-event alert, or `off` for silence. Strikes from drops, failed verification and flooding auto-ban at `MAX_STRIKES` when `ENABLE_AUTO_BAN` is on.
 
 Current private admin cards include:
 
@@ -198,16 +200,19 @@ The card also supports owner action buttons such as `✅ Save`, `🚫 Blacklist`
 | --- | --- | --- |
 | `/start` | Public | Open the Inline Console home page |
 | `/help` | Public | Show command help |
-| `/status` | Public | Show runtime status and feature summary |
+| `/status` | Owner only | Show runtime status and feature summary |
 | `/ping` | Public | Health check |
-| `/mode [chat\|forward]` | Public / per-user mode | Switch chat or forwarding mode |
-| `/membership_sharing` | Public | View active membership records |
+| `/mode [chat\|forward]` | Owner only | Switch chat or forwarding mode |
+| `/membership_sharing` | Owner only | View active membership records |
 | `/probe <text>` | Owner or policy-controlled | Return the full radar analysis schema |
 | `/ai_test <text>` | Same as probe policy | Legacy compatibility alias for `/probe` |
 | `/ai_provider` | Owner only | Open the runtime Provider switcher |
 | `/blacklist <uid>` | Owner only | Ban a user ID |
 | `/whitelist <uid>` | Owner only | Unban a user ID |
 | `/listall` | Owner only | Show task summary |
+| `/quarantine` | Owner only | Review quarantined stranger messages (release / ban / dismiss) |
+| `/guardstats` | Owner only | Anti-harassment interception counters |
+| `/trust <uid>` | Owner only | Mark a user verified + trusted |
 
 Recommended BotFather command list:
 
@@ -272,7 +277,7 @@ docker compose up -d --build
 - Runtime Provider switching does not expose API keys in Telegram messages.
 - Sender profile links are controlled by `ENABLE_SENDER_PROFILE_LINK` and can be disabled when needed.
 - Non-owner private users are forced into the forwarding service desk flow; automatic AI chat mode is reserved for owner/admin users.
-- Chinese gambling, registration-bonus, and multi-link promotional messages are filtered before AI calls where possible.
+- Chinese gambling, registration-bonus, solicitation and multi-link promotional messages are filtered before AI calls; stranger DMs additionally pass verification, probation, quota and duplicate checks before reaching the owner.
 - External AI Provider availability depends on key permissions, network environment, model availability, and provider uptime.
 
 ## Roadmap

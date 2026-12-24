@@ -1,6 +1,7 @@
 import json
 import os
 import logging
+import time
 from typing import Dict
 from src.config import settings
 
@@ -38,17 +39,33 @@ class BlacklistManager:
 			return True
 		return False
 
-	def add_strike(self, user_id: int, max_strikes: int = 3) -> str:
+	def add_strike(self, user_id: int, max_strikes: int | None = None) -> str:
+		"""Record a strike; warnings older than WARNING_EXPIRE_DAYS reset."""
+		limit = max_strikes if max_strikes is not None else settings.MAX_STRIKES
 		uid_str = str(user_id)
-		current = self.data["warnings"].get(uid_str, 0) + 1
-		if current >= max_strikes:
+		raw = self.data["warnings"].get(uid_str, 0)
+		if isinstance(raw, dict):
+			count = int(raw.get("count") or 0)
+			last_at = float(raw.get("last_at") or 0)
+		else:  # legacy plain-int format
+			count, last_at = int(raw or 0), 0.0
+		if last_at and time.time() - last_at > settings.WARNING_EXPIRE_DAYS * 86400:
+			count = 0
+		current = count + 1
+		if current >= limit:
 			self.ban_user(user_id)
 			return "banned"
-		self.data["warnings"][uid_str] = current
+		self.data["warnings"][uid_str] = {"count": current, "last_at": time.time()}
 		self._save_db()
 		return "warned"
 
 	def get_strike_count(self, user_id: int) -> int:
-		return self.data["warnings"].get(str(user_id), 0)
+		raw = self.data["warnings"].get(str(user_id), 0)
+		if isinstance(raw, dict):
+			last_at = float(raw.get("last_at") or 0)
+			if last_at and time.time() - last_at > settings.WARNING_EXPIRE_DAYS * 86400:
+				return 0
+			return int(raw.get("count") or 0)
+		return int(raw or 0)
 
 blacklist = BlacklistManager()

@@ -15,6 +15,7 @@ from src.services.membership import manager
 from src.services.private_threads import private_threads
 from src.services.state_manager import state_manager
 from src.services.task_manager import task_manager
+from src.services.abuse_guard import abuse_guard
 
 log = logging.getLogger(__name__)
 
@@ -296,6 +297,86 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     owner = is_owner(update)
     user_id = current_user_id(update)
 
+    if data.startswith("verify:"):
+        if user_id is None:
+            await query.answer()
+            return
+        try:
+            answer = int(data.split(":", 1)[1])
+        except ValueError:
+            await query.answer("无效选项。", show_alert=True)
+            return
+        result = abuse_guard.answer_challenge(user_id, answer)
+        if result == "verified":
+            await query.answer("✅ 确认成功！")
+            try:
+                await query.edit_message_text(
+                    "✅ 确认成功，谢谢你。现在把想说的话发给我，"
+                    "我会安静地递给主人 📨"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        elif result == "locked":
+            if abuse_guard.add_strike(user_id, "verification_failed"):
+                blacklist.ban_user(user_id)
+            await query.answer("尝试次数过多，请稍后再来。", show_alert=True)
+        elif result == "expired":
+            await query.answer("确认已过期，再发一条消息我会重新出题。", show_alert=True)
+        else:
+            await query.answer("不对哦，再想想。", show_alert=True)
+        return
+
+    if data.startswith("quar:"):
+        if not owner:
+            await query.answer("Owner only.", show_alert=True)
+            return
+        parts = data.split(":", 2)
+        if len(parts) < 3:
+            await query.answer("Invalid quarantine action.", show_alert=True)
+            return
+        action, item_id = parts[1], parts[2]
+        item = abuse_guard.quarantine_get(item_id)
+        if not item or item.get("status") != "pending":
+            await query.answer("这条已经处理过了。", show_alert=True)
+            return
+        if action == "ban":
+            blacklist.ban_user(int(item["user_id"]))
+            abuse_guard.quarantine_resolve(item_id, "banned")
+            await query.answer("🚫 已拉黑。", show_alert=True)
+        elif action == "dismiss":
+            abuse_guard.quarantine_resolve(item_id, "dismissed")
+            await query.answer("已忽略。", show_alert=True)
+        elif action == "release":
+            # Deliver the original message to the owner who tapped, mark
+            # the sender trusted, and wire the reply bridge.
+            try:
+                copied = await context.bot.copy_message(
+                    chat_id=query.message.chat_id,
+                    from_chat_id=int(item["chat_id"]),
+                    message_id=int(item["message_id"]),
+                )
+                state_manager.register_forward(
+                    copied.message_id, int(item["user_id"]),
+                    admin_chat_id=query.message.chat_id,
+                )
+            except Exception as error:  # noqa: BLE001
+                log.warning("Quarantine release copy failed item=%s: %s", item_id, error)
+                await query.answer("原消息已不可达（可能被删除），未放行。", show_alert=True)
+                return
+            abuse_guard.quarantine_resolve(item_id, "released")
+            abuse_guard.mark_trusted(int(item["user_id"]))
+            await query.answer("✅ 已放行，发送者已标记为可信。回复这条即可回话。", show_alert=True)
+        else:
+            await query.answer("Unknown quarantine action.", show_alert=True)
+        # Refresh the quarantine card if it was one.
+        try:
+            from src.bot.commands import render_quarantine
+            text, keyboard = render_quarantine()
+            await query.edit_message_text(text=text, reply_markup=keyboard)
+        except Exception:  # noqa: BLE001
+            pass
+        return
+
     if data.startswith("report:"):
         if not owner:
             await query.answer("Owner only.", show_alert=True)
@@ -455,6 +536,9 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if data == "menu:status":
+        if not owner:
+            await _safe_edit(query, "⛔ Permission denied. Owner tools only.", build_back_keyboard(), parse_mode=None)
+            return
         await _safe_edit(query, render_status_text(update), build_back_keyboard())
         return
 
@@ -467,6 +551,9 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if data == "menu:membership":
+        if not owner:
+            await _safe_edit(query, "⛔ Permission denied. Owner tools only.", build_back_keyboard(), parse_mode=None)
+            return
         await _safe_edit(query, render_membership_text(), build_back_keyboard())
         return
 
@@ -478,16 +565,25 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if data == "menu:mode":
+        if not owner:
+            await _safe_edit(query, "⛔ Permission denied. Owner tools only.", build_back_keyboard(), parse_mode=None)
+            return
         await _safe_edit(query, render_mode_text(update), build_mode_keyboard())
         return
 
     if data == "menu:mode:chat":
+        if not owner:
+            await _safe_edit(query, "⛔ Permission denied. Owner tools only.", build_back_keyboard(), parse_mode=None)
+            return
         if user_id is not None:
             state_manager.set_mode(user_id, "chat")
         await _safe_edit(query, render_mode_text(update), build_mode_keyboard())
         return
 
     if data == "menu:mode:forward":
+        if not owner:
+            await _safe_edit(query, "⛔ Permission denied. Owner tools only.", build_back_keyboard(), parse_mode=None)
+            return
         if user_id is not None:
             state_manager.set_mode(user_id, "forward")
         await _safe_edit(query, render_mode_text(update), build_mode_keyboard())

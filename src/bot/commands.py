@@ -6,7 +6,7 @@ import json
 import logging
 from typing import Any, Iterable
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
@@ -26,6 +26,7 @@ from src.services.safety import safety_filter
 from src.services.spam_events import spam_events
 from src.services.state_manager import state_manager
 from src.services.task_manager import task_manager
+from src.services.abuse_guard import abuse_guard
 
 log = logging.getLogger(__name__)
 
@@ -129,6 +130,15 @@ def render_customer_start_text() -> str:
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_owner(update):
+        uid = current_user_id(update)
+        if (
+            settings.ENABLE_STRANGER_VERIFICATION
+            and uid is not None
+            and not abuse_guard.is_verified(uid)
+        ):
+            from src.bot.handlers import send_verification_prompt
+            await send_verification_prompt(update, context)
+            return
         await safe_reply(update, render_customer_start_text(), parse_mode=None)
         return
 
@@ -151,15 +161,24 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "`/listall` - List all stored tasks\n"
     )
 
+    public_commands = (
+        "`/start` - Wake the agent\n"
+        "`/help` - Show this manual\n"
+        "`/ping` - Check bot responsiveness\n"
+    )
+    owner_public = (
+        "`/status` - System health & task stats\n"
+        "`/mode [chat|forward]` - Switch AI/Human routing\n"
+        "`/membership_sharing` - View tracked memberships\n"
+        "`/quarantine` - Review quarantined stranger messages\n"
+        "`/guardstats` - Anti-harassment counters\n"
+        "`/trust <uid>` - Mark a user verified + trusted\n"
+    )
     text = (
         "📚 **Atrioly Command List**\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        "`/start` - Wake the agent\n"
-        "`/help` - Show this manual\n"
-        "`/status` - System health & task stats\n"
-        "`/ping` - Check bot responsiveness\n"
-        "`/mode [chat|forward]` - Switch AI/Human routing\n"
-        "`/membership_sharing` - View tracked memberships\n"
+        f"{public_commands}"
+        f"{owner_public if is_owner(update) else ''}"
         f"{owner_hint}{owner_commands if is_owner(update) else ''}"
     )
     await safe_reply(update, text)
@@ -167,6 +186,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show current user mode, model, feature flags, and task statistics."""
+    if not await require_owner(update, "status"):
+        return
     user_id = current_user_id(update)
     mode = state_manager.get_mode(user_id) if user_id is not None else "chat"
 
@@ -217,6 +238,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def cmd_membership_sharing(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_owner(update, "membership_sharing"):
+        return
     try:
         subs = manager.get_active()
     except Exception as error:  # noqa: BLE001
@@ -276,6 +299,7 @@ async def cmd_whitelist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     try:
+        abuse_guard.mark_trusted(uid)
         if blacklist.unban_user(uid):
             log.info("Owner %s removed user %s from blacklist.", current_user_id(update), uid)
             await safe_reply(update, f"✅ User `{uid}` unbanned.")
@@ -394,6 +418,8 @@ async def cmd_spamlog(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Switch between `chat` (AI) and `forward` (Human) mode."""
+    if not await require_owner(update, "mode"):
+        return
     if not context.args:
         await safe_reply(update, "Usage: `/mode [chat|forward]`")
         return
@@ -464,6 +490,74 @@ async def cmd_inbox(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
     await safe_reply(update, "\n".join(lines).strip(), parse_mode=None)
+
+
+
+def render_quarantine(limit: int = 5) -> tuple[str, InlineKeyboardMarkup | None]:
+    pending = abuse_guard.quarantine_pending(limit=limit)
+    stats = abuse_guard.stats()
+    if not pending:
+        return "🧱 隔离区是空的，没有待处理的陌生人消息。", None
+    lines = [f"🧱 隔离区（待处理 {stats['quarantine_pending']} 条，显示最近 {len(pending)} 条）", ""]
+    keyboard: list[list[InlineKeyboardButton]] = []
+    for index, item in enumerate(pending, start=1):
+        repeat = f" ×{item['repeat_count']}" if int(item.get("repeat_count") or 1) > 1 else ""
+        lines.append(
+            f"{index}. {item.get('user_name') or 'Unknown'} ({item.get('user_id')}){repeat}"
+            f" score={item.get('score')} · {item.get('reason')}"
+        )
+        lines.append(f"   {str(item.get('preview') or '(media)')[:120]}")
+        keyboard.append([
+            InlineKeyboardButton(f"✅ 放行 {index}", callback_data=f"quar:release:{item['id']}"),
+            InlineKeyboardButton(f"🚫 拉黑 {index}", callback_data=f"quar:ban:{item['id']}"),
+            InlineKeyboardButton(f"忽略 {index}", callback_data=f"quar:dismiss:{item['id']}"),
+        ])
+    lines += ["", "放行会把原消息递给你，并把发送者标记为可信。"]
+    return "\n".join(lines), InlineKeyboardMarkup(keyboard)
+
+
+async def cmd_quarantine(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_owner(update, "quarantine"):
+        return
+    text, keyboard = render_quarantine()
+    await safe_reply(update, text, parse_mode=None, reply_markup=keyboard)
+
+
+async def cmd_guardstats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_owner(update, "guardstats"):
+        return
+    stats = abuse_guard.stats()
+    counters = stats["counters"]
+    lines = [
+        "🛡 Anti-Harassment Guard",
+        "",
+        f"未验证拦截：{counters.get('unverified_blocked', 0)}",
+        f"验证通过 / 失败：{counters.get('challenges_passed', 0)} / {counters.get('challenges_failed', 0)}",
+        f"隔离（待处理 {stats['quarantine_pending']}）：{counters.get('quarantined', 0)}",
+        f"直接丢弃：{counters.get('dropped', 0)}",
+        f"重复抑制：{counters.get('duplicates_suppressed', 0)}",
+        f"限流：{counters.get('rate_limited', 0)}",
+        f"正常转发：{counters.get('forwarded', 0)}",
+        f"已知用户 / 已验证 / 可信：{stats['known_users']} / {stats['verified_users']} / {stats['trusted_users']}",
+        f"摘要已发送：{counters.get('digests_sent', 0)}",
+    ]
+    await safe_reply(update, "\n".join(lines), parse_mode=None)
+
+
+async def cmd_trust(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_owner(update, "trust"):
+        return
+    if not context.args:
+        await safe_reply(update, "Usage: `/trust <uid>`")
+        return
+    try:
+        uid = int(context.args[0])
+    except ValueError:
+        await safe_reply(update, "Invalid UID. Usage: `/trust <uid>`")
+        return
+    abuse_guard.mark_trusted(uid)
+    blacklist.unban_user(uid)
+    await safe_reply(update, f"✅ User `{uid}` marked verified + trusted.")
 
 
 def _fmt_tags_hash(raw: Any) -> str:

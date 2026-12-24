@@ -97,6 +97,32 @@ class Settings(BaseSettings):
     WARNING_EXPIRE_DAYS: int = 30
     MIN_TEXT_LENGTH_FOR_AI: int = 5
 
+    # Anti-harassment guard (strangers in private chat)
+    # First-contact verification: unknown users must answer a one-tap
+    # arithmetic challenge before anything is forwarded or sent to AI.
+    ENABLE_STRANGER_VERIFICATION: bool = True
+    VERIFICATION_TTL_SECONDS: int = Field(default=600, ge=60)
+    VERIFICATION_MAX_ATTEMPTS: int = Field(default=3, ge=1)
+    # After verification a user is on probation: links / media / forwards are
+    # quarantined for owner review until trusted (owner release/reply, or
+    # this many clean forwarded messages).
+    PROBATION_CLEAN_MESSAGES_TO_TRUST: int = Field(default=3, ge=1)
+    STRICT_STRANGER_CONTENT: bool = True
+    # Spam score tiers (see SafetyFilter.analyze_spam).
+    SPAM_QUARANTINE_SCORE: int = Field(default=4, ge=1)
+    SPAM_DROP_SCORE: int = Field(default=8, ge=2)
+    # Flood / duplicate suppression for non-owner private messages.
+    PRIVATE_MESSAGES_PER_HOUR: int = Field(default=20, ge=1)
+    PRIVATE_FORWARDS_PER_HOUR: int = Field(default=60, ge=1)
+    DUPLICATE_WINDOW_SECONDS: int = Field(default=600, ge=10)
+    DUPLICATE_MAX_REPEATS: int = Field(default=2, ge=1)
+    # Owner notification for blocked/quarantined spam:
+    # digest (batched, default) | immediate (legacy per-event) | off
+    SPAM_ALERT_MODE: str = "digest"
+    QUARANTINE_DIGEST_MIN_ITEMS: int = Field(default=10, ge=1)
+    QUARANTINE_DIGEST_INTERVAL_HOURS: float = Field(default=6.0, gt=0)
+    QUARANTINE_MAX_ITEMS: int = Field(default=200, ge=10)
+
     # Radar
     RADAR_RECENT_HOURS: int = 24
     MIN_CONFIDENCE_TO_FORWARD: float = 0.65
@@ -137,6 +163,12 @@ class Settings(BaseSettings):
     @classmethod
     def parse_forward_to(cls, value: Any) -> List[int]:
         return cls._parse_id_collection(value)
+
+    @field_validator("SPAM_ALERT_MODE", mode="before")
+    @classmethod
+    def normalize_spam_alert_mode(cls, value: Any) -> str:
+        mode = str(value or "digest").strip().lower()
+        return mode if mode in {"digest", "immediate", "off"} else "digest"
 
     @field_validator("LOG_LEVEL", mode="before")
     @classmethod
@@ -521,6 +553,12 @@ class Settings(BaseSettings):
             "ai_provider_retry_times": self.AI_PROVIDER_RETRY_TIMES,
             "ai_failover_fast_on_network_error": self.AI_FAILOVER_FAST_ON_NETWORK_ERROR,
             "ai_cache_ttl_seconds": self.AI_CACHE_TTL_SECONDS,
+            "stranger_verification": self.ENABLE_STRANGER_VERIFICATION,
+            "strict_stranger_content": self.STRICT_STRANGER_CONTENT,
+            "spam_alert_mode": self.SPAM_ALERT_MODE,
+            "spam_quarantine_score": self.SPAM_QUARANTINE_SCORE,
+            "spam_drop_score": self.SPAM_DROP_SCORE,
+            "private_messages_per_hour": self.PRIVATE_MESSAGES_PER_HOUR,
         }
 
 

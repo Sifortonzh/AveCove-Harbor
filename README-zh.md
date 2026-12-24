@@ -41,7 +41,7 @@ Wanatring 面向真实自部署场景：足够轻，可以跑在普通 VPS 上�
 - **OpenAI-first 快速兜底**：默认优先使用 OpenAI；当前环境不可达时，按请求快速 fallback 到 DeepSeek。
 - **中文广告硬拦截**：通过正则与多链接密度规则，优先拦截博彩、注册送、网广、推广等明显垃圾信息。
 - **Admin Report Card 2.0**：群组雷达命中后，以可操作卡片转发给 Owner，支持查看发信人、黑名单、备注等按钮入口。
-- **Private Service Desk 2.0**：非 Owner 私聊默认进入转发服务台，并向用户返回更温和的送达确认。
+- **Private Service Desk 2.0**：非 Owner 私聊先过防骚扰守卫（首次验证、观察期、隔离区），通过后再进入转发服务台。
 
 ---
 
@@ -171,11 +171,13 @@ Provider 是否可用取决于 API Key、账号状态、服务器网络与模型
 Wanatring 可以充当私聊消息桥：
 
 1. 非 Owner 用户私聊 Bot。
-2. Wanatring 默认强制进入 **Forward / Service Desk** 流程，不会把普通用户误判为 Chat 模式。
-3. Bot 对消息进行分析、分类或摘要，并生成私聊服务台卡片转发给 Owner。
-4. 用户会收到送达确认，例如「消息已悄悄递给主人啦」。
-5. Owner 在 Telegram 中直接回复被转发的消息。
-6. Wanatring 将回复回传给原用户，Owner 的工作流仍然停留在 Telegram 内。
+2. **首次接触验证**：陌生人先点选一道简单算术题，确认前不转发、不调用 AI。守卫上线前已知的联系人自动放行验证。
+3. **观察期**：刚验证的用户可发纯文本；带链接、媒体或转发消息先进入隔离区，等 Owner 放行/回复、`/trust <uid>`，或累计 `PROBATION_CLEAN_MESSAGES_TO_TRUST` 条干净消息后成为可信用户。
+4. **分级处置**：垃圾评分分 allow / 隔离（`SPAM_QUARANTINE_SCORE`）/ 直接丢弃（`SPAM_DROP_SCORE`），并有混淆写法识别、重复内容与跨账号同文案抑制、每小时配额。
+5. 通过的消息才做 AI 分析并生成私聊服务台卡片转发给 Owner，用户收到送达确认。
+6. Owner 直接回复被转发的消息，Wanatring 回传给原用户，并把对方标记为可信。
+
+被拦截和隔离的消息默认不再逐条打扰 Owner：`SPAM_ALERT_MODE=digest` 时只发批量摘要，Owner 用 `/quarantine` 逐条放行/拉黑/忽略，用 `/guardstats` 看拦截计数。需要旧行为可设 `immediate`，完全静默可设 `off`。丢弃、验证失败、洪泛累计到 `MAX_STRIKES` 且 `ENABLE_AUTO_BAN=true` 时自动拉黑。
 
 当 `ENABLE_SENDER_PROFILE_LINK=true` 时，转发 / 管理员报告中可以附带发信人的可点击主页链接。
 
@@ -326,16 +328,19 @@ docker compose up -d --build
 | :--- | :--- | :--- |
 | `/start` | 公开 | 打开 Wanatring Inline Console。 |
 | `/help` | 公开 | 查看帮助与可用指令。 |
-| `/status` | 公开 | 查看运行状态、功能开关与 AI Provider 摘要。 |
+| `/status` | Owner only | 查看运行状态、功能开关与 AI Provider 摘要。 |
 | `/ping` | 公开 | 基础健康检查。 |
-| `/membership_sharing` | 公开 | 查看合租记录与雷达信息。 |
+| `/membership_sharing` | Owner only | 查看合租记录与雷达信息。 |
 | `/mode [chat\|forward]` | Owner / 依配置 | 切换 Chat / Forward 模式。 |
 | `/probe <文本>` | Owner / 依配置 | 分析一条消息并返回结构化雷达结果。 |
 | `/ai_test <文本>` | 兼容旧指令 | probe 类测试的兼容别名。 |
 | `/ai_provider` | Owner only | 打开运行时 AI Provider 切换器。 |
 | `/listall` | Owner only | 查看 Todo、Reminder、Special Day、Anniversary。 |
 | `/blacklist <uid>` | Owner only | 将某个用户 ID 加入黑名单。 |
-| `/whitelist <uid>` | Owner only | 从黑名单中移除某个用户 ID。 |
+| `/whitelist <uid>` | Owner only | 从黑名单中移除某个用户 ID，并标记为可信。 |
+| `/quarantine` | Owner only | 查看隔离区，逐条放行 / 拉黑 / 忽略。 |
+| `/guardstats` | Owner only | 查看防骚扰拦截计数。 |
+| `/trust <uid>` | Owner only | 将用户标记为已验证 + 可信。 |
 
 推荐的 BotFather 默认命令列表：
 

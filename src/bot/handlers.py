@@ -17,6 +17,8 @@ from src.services.spam_events import spam_events
 from src.services.state_manager import state_manager
 from src.services.task_manager import task_manager  # NEW
 from src.services.rate_limit import WindowLimiter
+from src.services.abuse_guard import abuse_guard, content_hash
+import time as _time
 
 # Setup Logger
 log = logging.getLogger(__name__)
@@ -338,7 +340,12 @@ async def _auto_block_spam_sender(
         return
 
     deleted = await _try_delete_message(msg)
-    blacklist.ban_user(user.id)
+    abuse_guard.count("dropped")
+    abuse_guard.note_campaign(content_hash(text), user.id)
+    if settings.ENABLE_AUTO_BAN:
+        blacklist.ban_user(user.id)
+    else:
+        blacklist.add_strike(user.id)
     preview = text[:300]
     try:
         records = blacklist.data.setdefault("records", {})
@@ -372,14 +379,20 @@ async def _auto_block_spam_sender(
         deleted=deleted,
         message_preview=preview,
     )
-    await _send_spam_owner_alert(
-        context,
-        user=user,
-        chat=chat,
-        spam_result=spam_result,
-        deleted=deleted,
-        preview=preview,
-    )
+    # Per-event alerts turn the filter itself into a harassment channel
+    # (rotate accounts -> owner gets an alert each time). Default is a
+    # batched digest; immediate keeps the legacy behaviour.
+    if settings.SPAM_ALERT_MODE == "immediate":
+        await _send_spam_owner_alert(
+            context,
+            user=user,
+            chat=chat,
+            spam_result=spam_result,
+            deleted=deleted,
+            preview=preview,
+        )
+    elif settings.SPAM_ALERT_MODE == "digest":
+        await maybe_send_quarantine_digest(context)
 
 def _fmt_tags_hash(tags) -> str:
     """将标签列表/字符串统一转为 '#tag' 形式。"""
@@ -393,6 +406,89 @@ def _fmt_tags_hash(tags) -> str:
         for t in tags
         if isinstance(t, str) and t.strip()
     )
+
+
+
+def _message_meta(msg) -> dict:
+    entities = list(getattr(msg, "entities", None) or []) + list(
+        getattr(msg, "caption_entities", None) or []
+    )
+    has_link = any(getattr(e, "type", "") in {"url", "text_link"} for e in entities)
+    media_unique_id = None
+    has_media = False
+    for attr in ("photo", "document", "video", "audio", "voice", "animation", "video_note", "sticker"):
+        value = getattr(msg, attr, None)
+        if value:
+            has_media = True
+            item = value[-1] if isinstance(value, (list, tuple)) else value
+            media_unique_id = getattr(item, "file_unique_id", None)
+            break
+    is_forwarded = bool(
+        getattr(msg, "forward_origin", None) or getattr(msg, "forward_date", None)
+    )
+    return {
+        "has_link": has_link,
+        "has_media": has_media,
+        "is_forwarded": is_forwarded,
+        "media_unique_id": media_unique_id,
+    }
+
+
+async def send_verification_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Ask a stranger to pass a one-tap arithmetic check (throttled)."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg:
+        return
+    now = _time.monotonic()
+    last = float(context.user_data.get("verify_prompt_at") or 0)
+    if now - last < 60:
+        return
+    context.user_data["verify_prompt_at"] = now
+    challenge = abuse_guard.start_challenge(user.id)
+    keyboard = InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton(str(option), callback_data=f"verify:{option}")
+            for option in challenge["options"]
+        ]]
+    )
+    await msg.reply_text(
+        "🌿 你好，我是 Wanatring。第一次联系需要做个简单确认，"
+        f"避免广告骚扰打扰主人：\n\n{challenge['question']}\n\n"
+        "点对答案后，再把你想说的话发给我就好。",
+        reply_markup=keyboard,
+    )
+
+
+async def maybe_send_quarantine_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Batched owner summary instead of one alert per harassment attempt."""
+    if not abuse_guard.digest_due():
+        return
+    pending = abuse_guard.quarantine_pending(limit=5)
+    stats = abuse_guard.stats()
+    lines = [
+        "🧱 <b>隔离区摘要</b>",
+        "",
+        f"待处理：{stats['quarantine_pending']} 条（已静默拦截，未即时打扰你）",
+        "",
+    ]
+    for item in pending:
+        name = html.escape(str(item.get("user_name") or "Unknown"))
+        preview = html.escape(str(item.get("preview") or "(media)")[:80])
+        lines.append(f"• {name}（{item.get('user_id')}）score={item.get('score')}：{preview}")
+    lines += ["", "发送 /quarantine 查看并一键放行 / 拉黑，/guardstats 看拦截计数。"]
+    sent = False
+    for owner_id in settings.OWNER_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=owner_id, text="\n".join(lines),
+                parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+            )
+            sent = True
+        except Exception as error:  # noqa: BLE001
+            log.warning("Failed to send quarantine digest to %s: %s", owner_id, error)
+    if sent:
+        abuse_guard.mark_digest_sent()
 
 
 async def gatekeeper_middleware(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -434,7 +530,11 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
     )
 
     # --- 1. Zero-Cost Safety Check ---
-    spam_result = safety_filter.analyze_spam(text)
+    spam_result = (
+        safety_filter.analyze_spam(text)
+        if settings.ENABLE_HEURISTIC_FILTER
+        else {"is_spam": False, "score": 0, "signals": []}
+    )
     if spam_result.get("is_spam"):
         log.info(
             "🛡️ SPAM DETECTED (Layer 1) | user_id=%s score=%s signals=%s",
@@ -458,6 +558,14 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
     else:
         log.info("✅ KEYWORD MATCHED | Proceeding to AI Analysis.")
 
+    if not settings.ENABLE_AI_FILTER:
+        return
+    # Same offer reposted in the same group: analyse/forward once.
+    chat_id = update.effective_chat.id if update.effective_chat else 0
+    if abuse_guard.check_duplicate(chat_id, content_hash(text)):
+        abuse_guard.count("radar_duplicates_suppressed")
+        return
+
     # --- 3. AI Analysis ---
     try:
         log.info("🧠 Sending to AI Agent for context analysis...")
@@ -469,30 +577,28 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # --- 4. Logic Branching ---
 
-    # Branch A: Spam Enforcement
+    # Branch A: Spam Enforcement (silent: public warnings amplify spam
+    # and give harassers feedback; owner sees it in the digest instead)
     if analysis.get("is_spam"):
         reason = analysis.get("spam_reason", "Spam detected")
-        log.warning(f"🤖 AI SPAM DETECTED | Reason: {reason}")
-
-        status = blacklist.add_strike(user.id)
-
-        if status == "banned":
-            await msg.reply_text(
-                f"🚫 **System Alert**\nUser {user.mention_html()} has been banned.\nReason: {reason}",
-                parse_mode="HTML",
-            )
-            log.info(f"🚫 User {user.id} BANNED.")
-        elif status == "warned":
-            count = blacklist.get_strike_count(user.id)
-            await msg.reply_text(
-                f"⚠️ **Warning ({count}/3)**\n{user.mention_html()}, message flagged: {reason}",
-                parse_mode="HTML",
-            )
-            log.info(f"⚠️ User {user.id} WARNED.")
+        log.warning("AI spam in group user_id=%s reason=%s", user.id if user else None, reason)
+        await _try_delete_message(msg)
+        abuse_guard.count("dropped")
+        if user:
+            if abuse_guard.add_strike(user.id, "group_ai_spam"):
+                blacklist.ban_user(user.id)
+            else:
+                blacklist.add_strike(user.id)
         return
 
     # Branch B: Membership Opportunity
-    if analysis.get("is_membership"):
+    confidence = analysis.get("confidence") or 0
+    risk = analysis.get("risk_score") or 0
+    if (
+        analysis.get("is_membership")
+        and confidence >= settings.MIN_CONFIDENCE_TO_FORWARD
+        and risk < settings.HIGH_RISK_THRESHOLD
+    ):
         platform = analysis.get("platform", "Unknown")
 
         log.info(f"💎 MEMBERSHIP FOUND | Platform: {platform} | Forwarding to admins...")
@@ -531,19 +637,6 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     text = _message_text_or_caption(msg)
-
-    # 0. Safety Check
-    spam_result = safety_filter.analyze_spam(text)
-    if spam_result.get("is_spam"):
-        if user.id not in settings.OWNER_IDS:
-            private_contacts.upsert_from_user(
-                user,
-                category="spam",
-                priority="urgent",
-                summary=text[:120],
-            )
-            await _auto_block_spam_sender(update, context, spam_result, text)
-        return
 
     mode = state_manager.get_mode(user.id)
 
@@ -646,16 +739,112 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             await msg.reply_text(f"🤖 {reply_text}")
             return
 
-    # --- 2. 普通用户：根据 mode 切换 Chat / Forward ---
+    # --- 2. 普通用户：防骚扰守卫 -> AI 分类 -> 转发服务台 ---
+    # Order matters: every cheap check runs before any AI call and before
+    # the owner is notified, so harassment costs the sender effort, not
+    # the owner's attention or AI budget.
+    meta = _message_meta(msg)
+    digest = content_hash(text, meta["media_unique_id"])
 
-    log.info(f"Private message mode for user {user.id}: {mode}")
+    if not abuse_guard.check_private_quota(user.id):
+        abuse_guard.count("rate_limited")
+        log.info("abuse_guard decision=rate_limited user_id=%s", user.id)
+        if abuse_guard.add_strike(user.id, "private_flood"):
+            blacklist.ban_user(user.id)
+        return  # silent: replying would amplify a flood
 
-    # 2.1 Chat 模式：仅 owner 使用；普通私聊用户保持转人工转发。
-    if mode == "chat":
-        log.info("Forcing non-owner private user %s to forward mode.", user.id)
+    # Grandfather known contacts from before the guard existed.
+    if not abuse_guard.is_verified(user.id):
+        known = private_contacts.get(user.id) or {}
+        if int(known.get("message_count") or 0) >= 1 and known.get("last_category") != "spam":
+            abuse_guard.mark_verified(user.id)
 
-    # 2.2 Forward 模式（默认）：先做 AI 分类，再转发给管理员
-    analysis = await agent.analyze_private_message(text)
+    if settings.ENABLE_STRANGER_VERIFICATION and not abuse_guard.is_verified(user.id):
+        abuse_guard.count("unverified_blocked")
+        await send_verification_prompt(update, context)
+        return
+
+    spam_result = (
+        safety_filter.analyze_spam(text)
+        if settings.ENABLE_HEURISTIC_FILTER
+        else {"is_spam": False, "score": 0, "signals": [], "url_count": 0}
+    )
+    score = int(spam_result.get("score") or 0)
+    has_link = meta["has_link"] or int(spam_result.get("url_count") or 0) > 0
+
+    if abuse_guard.check_duplicate(user.id, digest):
+        abuse_guard.count("duplicates_suppressed")
+        log.info("abuse_guard decision=duplicate user_id=%s", user.id)
+        # Only spammy repeats earn a strike; a legit user repeating
+        # "你好" is suppressed, not punished.
+        if score >= settings.SPAM_QUARANTINE_SCORE and abuse_guard.add_strike(user.id, "duplicate_flood"):
+            blacklist.ban_user(user.id)
+        return
+
+    decision, reason = abuse_guard.decide_private(
+        user_id=user.id,
+        score=score,
+        has_link=has_link,
+        has_media=meta["has_media"],
+        is_forwarded=meta["is_forwarded"],
+        text_length=len(text),
+    )
+    # Coordinated campaign: same content already dropped from >=3 accounts.
+    if decision == "quarantine" and abuse_guard.campaign_users(digest) >= 3:
+        decision, reason = "drop", "known spam campaign content"
+
+    if decision == "drop":
+        await _auto_block_spam_sender(update, context, spam_result, text)
+        return
+
+    if decision == "quarantine":
+        abuse_guard.quarantine_add(
+            user_id=user.id,
+            user_name=user.full_name or "Unknown",
+            username=user.username,
+            chat_id=msg.chat_id,
+            message_id=msg.message_id,
+            preview=text or "(media / forwarded message)",
+            score=score,
+            signals=list(spam_result.get("signals") or []),
+            reason=reason,
+            digest=digest,
+        )
+        await maybe_send_quarantine_digest(context)
+        now = _time.monotonic()
+        if now - float(context.user_data.get("quarantine_ack_at") or 0) >= 3600:
+            context.user_data["quarantine_ack_at"] = now
+            await msg.reply_text(
+                "✅ 已收到。带链接或媒体的留言会先经主人确认，"
+                "确认后我会第一时间递过去，请稍等 🌿"
+            )
+        return
+
+    if not abuse_guard.check_forward_quota():
+        abuse_guard.quarantine_add(
+            user_id=user.id,
+            user_name=user.full_name or "Unknown",
+            username=user.username,
+            chat_id=msg.chat_id,
+            message_id=msg.message_id,
+            preview=text or "(media)",
+            score=score,
+            signals=list(spam_result.get("signals") or []),
+            reason="hourly forward quota reached",
+            digest=digest,
+        )
+        await maybe_send_quarantine_digest(context)
+        return
+
+    # AI classification only for allowed, sufficiently long text.
+    if settings.ENABLE_AI_FILTER and len(text) >= settings.MIN_TEXT_LENGTH_FOR_AI:
+        analysis = await agent.analyze_private_message(text)
+    else:
+        analysis = {
+            "is_spam": False,
+            "category": "general",
+            "summary": text[:120] or "(media message)",
+        }
 
     values = _private_thread_values(update, analysis)
     private_contacts.upsert_from_user(
@@ -665,11 +854,22 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         summary=values["summary_raw"],
     )
 
-    # Spam Enforcement
+    # AI-flagged but heuristic-clean: quarantine for owner judgement
+    # instead of striking on a model opinion alone.
     if analysis.get("is_spam"):
-        status = blacklist.add_strike(user.id)
-        if status == "banned":
-            await msg.reply_text("🚫 You have been banned for spam.")
+        abuse_guard.quarantine_add(
+            user_id=user.id,
+            user_name=user.full_name or "Unknown",
+            username=user.username,
+            chat_id=msg.chat_id,
+            message_id=msg.message_id,
+            preview=text or "(media)",
+            score=score,
+            signals=[*list(spam_result.get("signals") or []), "ai_spam"],
+            reason="AI classified as spam",
+            digest=digest,
+        )
+        await maybe_send_quarantine_digest(context)
         return
 
     header, _ = build_private_service_card(update, analysis)
@@ -717,6 +917,8 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             log.error(f"Failed to forward DM to {admin_id}: {e}")
 
     if delivered:
+        abuse_guard.note_clean_forward(user.id)
+        abuse_guard.count("forwarded")
         await msg.reply_text(
             "✅ 已收到你的消息，Wanatring 已悄悄递给主人啦 📨\n"
             "先喝口水等一等，他看到后会尽快回你～ 🌿"
@@ -755,6 +957,7 @@ async def handle_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
     # 4. 回发给原始用户
     try:
         await context.bot.copy_message(chat_id=original_user_id, from_chat_id=msg.chat_id, message_id=msg.message_id)
+        abuse_guard.mark_trusted(original_user_id)
         await msg.reply_text("✅ 回复已送达给用户。")
     except Exception as e:
         log.error("Failed to relay owner reply to user_id=%s: %s", original_user_id, e, exc_info=e)

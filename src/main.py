@@ -31,6 +31,9 @@ from src.bot.commands import (
     cmd_mode,
     cmd_ping,
     cmd_probe,
+    cmd_quarantine,
+    cmd_guardstats,
+    cmd_trust,
     cmd_spamlog,
     cmd_start,
     cmd_status,
@@ -155,12 +158,15 @@ def register_commands(application: Application[Any, Any, Any, Any, Any, Any]) ->
         "inbox": cmd_inbox,
         "spamlog": cmd_spamlog,
         "listall": cmd_listall,
+        "quarantine": cmd_quarantine,
+        "guardstats": cmd_guardstats,
+        "trust": cmd_trust,
     }
 
     for command, handler in command_handlers.items():
         application.add_handler(CommandHandler(command, handler))
 
-    application.add_handler(CallbackQueryHandler(handle_menu_callback, pattern=r"^(menu:|report:|private:|spam:)"))
+    application.add_handler(CallbackQueryHandler(handle_menu_callback, pattern=r"^(menu:|report:|private:|spam:|verify:|quar:)"))
 
 
 def register_message_handlers(application: Application[Any, Any, Any, Any, Any, Any]) -> None:
