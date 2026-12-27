@@ -103,10 +103,25 @@ class Settings(BaseSettings):
     ENABLE_STRANGER_VERIFICATION: bool = True
     VERIFICATION_TTL_SECONDS: int = Field(default=600, ge=60)
     VERIFICATION_MAX_ATTEMPTS: int = Field(default=3, ge=1)
+    # Answers tapped faster than this are treated as automated: the
+    # challenge is re-issued (attempt counted, no strike the first time).
+    # Production spammers solved the old 3-option challenge in seconds.
+    VERIFICATION_MIN_ANSWER_SECONDS: float = Field(default=3.0, ge=0)
+    # First-contact quarantine: the first message(s) from a newly verified,
+    # untrusted stranger are held for owner review instead of forwarded,
+    # because verified spammers pitch immediately after passing. While a
+    # first-contact item is pending, further messages are held too; owner
+    # release/reply trusts instantly, dismiss resumes normal probation.
+    # Grandfathered known contacts and users already forwarded before this
+    # feature (clean_count > 0) are exempt.
+    ENABLE_FIRST_CONTACT_QUARANTINE: bool = True
+    FIRST_CONTACT_QUARANTINE_MESSAGES: int = Field(default=1, ge=0)
     # After verification a user is on probation: links / media / forwards are
     # quarantined for owner review until trusted (owner release/reply, or
-    # this many clean forwarded messages).
-    PROBATION_CLEAN_MESSAGES_TO_TRUST: int = Field(default=3, ge=1)
+    # this many clean forwarded messages spread over at least the minimum
+    # probation age — bait accounts sent 3 clean messages then pitched).
+    PROBATION_CLEAN_MESSAGES_TO_TRUST: int = Field(default=10, ge=1)
+    PROBATION_MIN_TRUST_AGE_HOURS: float = Field(default=24.0, ge=0)
     STRICT_STRANGER_CONTENT: bool = True
     # Spam score tiers (see SafetyFilter.analyze_spam).
     SPAM_QUARANTINE_SCORE: int = Field(default=4, ge=1)
@@ -554,6 +569,10 @@ class Settings(BaseSettings):
             "ai_failover_fast_on_network_error": self.AI_FAILOVER_FAST_ON_NETWORK_ERROR,
             "ai_cache_ttl_seconds": self.AI_CACHE_TTL_SECONDS,
             "stranger_verification": self.ENABLE_STRANGER_VERIFICATION,
+            "first_contact_quarantine": self.ENABLE_FIRST_CONTACT_QUARANTINE,
+            "first_contact_quarantine_messages": self.FIRST_CONTACT_QUARANTINE_MESSAGES,
+            "probation_clean_messages_to_trust": self.PROBATION_CLEAN_MESSAGES_TO_TRUST,
+            "probation_min_trust_age_hours": self.PROBATION_MIN_TRUST_AGE_HOURS,
             "strict_stranger_content": self.STRICT_STRANGER_CONTENT,
             "spam_alert_mode": self.SPAM_ALERT_MODE,
             "spam_quarantine_score": self.SPAM_QUARANTINE_SCORE,

@@ -14,11 +14,31 @@ class SafetyFilter:
     ]
 
     CHINESE_GAMBLING_CASINO_RE = re.compile(
-        r"博彩|赌博|赌场|棋牌|彩票|真人|视讯|娱乐城|娱乐平台|赌博平台|购彩平台",
+        r"博彩|赌博|赌场|棋牌|彩票|真人|视讯|娱乐城|娱乐平台|赌博平台|购彩平台|"
+        r"线上娱乐|爆率|体育.{0,6}(?:投注|盘口|下注)|(?:投注|盘口|下注).{0,6}体育",
         re.IGNORECASE,
     )
     REGISTRATION_PROMO_RE = re.compile(
-        r"注册送|注册送彩金|送彩金|首存|首充|充值送|返利|返水|包赔|包赢|稳赚|日赚|躺赚",
+        r"注册送|注册送彩金|送彩金|首复存|首存|复存|首充|充值送|存送|返利|返水|包赔|包赢|稳赚|日赚|躺赚",
+        re.IGNORECASE,
+    )
+    # Ad-space /招商 pitches observed in production quarantine
+    # （黄金广告位 / 关键词置顶轮播 / 全面招商 / 精准买家）.
+    AD_SPACE_TERMS = (
+        "广告位", "招商", "置顶轮播", "关键词置顶", "精准买家", "黄金广告",
+    )
+    AD_SPACE_RE = re.compile("|".join(AD_SPACE_TERMS), re.IGNORECASE)
+    # Urgency bait （跑马圈地 / 时间有限 / 先到先得）: one phrase can be
+    # normal chat, a stack of them is a pitch. Weighted by distinct count.
+    URGENCY_BAIT_TERMS = (
+        "跑马圈地", "时间有限", "先到先得", "名额有限", "错过不再", "限时开放",
+    )
+    # Bare domain with no scheme/www (e.g. 1820382.com) — the classic
+    # gambling-ad signature that URL_TOKEN_RE counts but never scored.
+    BARE_DOMAIN_RE = re.compile(
+        r"(?<![\w@./-])(?:[a-z0-9][a-z0-9-]{1,62}\.)+"
+        r"(?:com|net|org|cc|vip|top|xyz|icu|bet|fun|site|online|app|io|me|tv|club|cn)\b"
+        r"(?![\w-]*\.(?:png|jpe?g|gif|mp4|pdf|docx?|xlsx?)\b)",
         re.IGNORECASE,
     )
     BETTING_TERMS_RE = re.compile(
@@ -110,6 +130,9 @@ class SafetyFilter:
         bot_username_count = len(SafetyFilter.TELEGRAM_BOT_RE.findall(original))
         free_count = len(re.findall(r"免费", original))
         has_solicitation = bool(SafetyFilter.SOLICITATION_RE.search(original))
+        ad_space_hits = {t for t in SafetyFilter.AD_SPACE_TERMS if t in original}
+        urgency_hits = {t for t in SafetyFilter.URGENCY_BAIT_TERMS if t in original}
+        bare_domain_count = len(SafetyFilter.BARE_DOMAIN_RE.findall(original))
         shortener_count = len(SafetyFilter.SHORTENER_RE.findall(original))
         has_phone = bool(SafetyFilter.PHONE_RE.search(original))
         repeated_char = bool(re.search(r"(.)\1{7,}", original))
@@ -131,6 +154,18 @@ class SafetyFilter:
             add(4, "betting_terms", "betting keyword")
         if has_ad_promo:
             add(3, "ad_promotion", "ad promotion keyword")
+        if ad_space_hits:
+            # One strong term quarantines; a stack （广告位+置顶轮播+招商）
+            # is an ad-space pitch and drops.
+            add(4 + 2 * (len(ad_space_hits) - 1), "ad_space_pitch", "ad-space /招商 pitch")
+        if len(urgency_hits) >= 3:
+            add(6, "urgency_bait", "stacked urgency bait phrases")
+        elif len(urgency_hits) == 2:
+            add(4, "urgency_bait", "urgency bait phrases")
+        elif len(urgency_hits) == 1:
+            add(1, "urgency_bait", "urgency phrase")
+        if bare_domain_count:
+            add(2 + min(bare_domain_count - 1, 2), "bare_domain", "bare domain without scheme")
         if has_suspicious_finance:
             add(3, "suspicious_finance", "suspicious finance keyword")
         if has_ranking_traffic:
@@ -167,11 +202,18 @@ class SafetyFilter:
         has_any_gambling_promo = any(
             [has_gambling, has_registration_promo, has_betting, has_ad_promo, has_suspicious_finance]
         )
+        high_confidence = False
         if has_solicitation and (url_count or t_me_count or username_count or shortener_count):
             add(3, "solicitation_link_combo", "solicitation + link/contact handle")
             high_confidence = True
-
-        high_confidence = False
+        if bare_domain_count and (has_gambling or has_registration_promo or has_betting):
+            add(3, "bare_domain_gambling_combo", "bare domain + gambling promo")
+            high_confidence = True
+        if len(urgency_hits) >= 2 and (
+            ad_space_hits or has_ad_promo or has_solicitation or url_count or username_count
+        ):
+            add(3, "urgency_promo_combo", "urgency bait + promotion/link")
+            high_confidence = True
         if has_any_gambling_promo and url_count >= 2:
             add(4, "promo_keyword_multi_url", "promo keyword + multi-url")
             high_confidence = True

@@ -3,18 +3,25 @@
 Layers, cheapest first (all before any AI call or owner notification):
 
 1. First-contact verification - an unknown user must answer a one-tap
-   arithmetic challenge. Until then nothing is forwarded and no AI runs.
-2. Probation - a newly verified user may send plain text, but links,
-   media and forwarded messages are quarantined for owner review until
-   the user is trusted (owner release/reply, or enough clean messages).
-3. Score tiers - heuristic spam score maps to allow / quarantine / drop.
-4. Flood + duplicate suppression - per-user hourly quota, identical
+   arithmetic challenge (4 options; sub-3-second answers are re-challenged
+   as automated). Until then nothing is forwarded and no AI runs.
+2. First-contact quarantine - the first message(s) from a newly verified
+   stranger are held for owner review, because production spammers pitch
+   seconds after verifying. Grandfathered known contacts and users who
+   were already forwarded before this layer existed are exempt.
+3. Probation - links, media and forwarded messages are quarantined for
+   owner review until the user is trusted (owner release/reply, or enough
+   clean messages over at least the minimum probation age).
+4. Score tiers - heuristic spam score maps to allow / quarantine / drop.
+5. Flood + duplicate suppression - per-user hourly quota, identical
    content repeats, and cross-account campaign hashes.
-5. Quarantine + digest - borderline content is stored silently and the
+6. Quarantine + digest - borderline content is stored silently and the
    owner gets a batched digest instead of one alert per harassment
    attempt. Owner can release (marks trusted), dismiss, or ban per item.
-6. Strikes - drops, failed verification and flooding accrue strikes;
-   reaching the threshold auto-bans (when ENABLE_AUTO_BAN is on).
+7. Strikes - drops, failed verification, flooding, high-score quarantine
+   and AI-classified spam accrue strikes; reaching the threshold
+   auto-bans (when ENABLE_AUTO_BAN is on). Link/media-only quarantine
+   from an untrusted user does not strike (could be legitimate).
 
 State lives in one JSON file under DATA_DIR and is written atomically.
 Counters are kept so `/guardstats` can show what was intercepted.
@@ -96,6 +103,11 @@ class AbuseGuard:
                 "challenge": None,
                 "recent_hashes": {},
                 "first_seen": self.clock(),
+                # First-contact quarantine bookkeeping. Records written by
+                # older versions lack these fields; every read below uses
+                # .get() with a safe default, so old state loads unchanged.
+                "grandfathered": False,
+                "first_contact_quarantined": 0,
             },
         )
 
@@ -115,30 +127,72 @@ class AbuseGuard:
             record = self._data["users"].get(str(user_id)) or {}
             return bool(record.get("trusted"))
 
-    def mark_verified(self, user_id: int, *, trusted: bool = False) -> None:
+    def is_grandfathered(self, user_id: int) -> bool:
+        with self._lock:
+            record = self._data["users"].get(str(user_id)) or {}
+            return bool(record.get("grandfathered"))
+
+    def mark_verified(
+        self, user_id: int, *, trusted: bool = False, grandfathered: bool = False
+    ) -> None:
         with self._lock:
             record = self._user_locked(user_id)
             record["verified"] = True
             record["challenge"] = None
             if trusted:
                 record["trusted"] = True
+            if grandfathered:
+                record["grandfathered"] = True
             self._save_locked()
 
     def mark_trusted(self, user_id: int) -> None:
         self.mark_verified(user_id, trusted=True)
 
+    def mark_grandfathered(self, user_id: int) -> None:
+        """Exempt a pre-guard known contact from first-contact quarantine."""
+        self.mark_verified(user_id, grandfathered=True)
+
     def note_clean_forward(self, user_id: int) -> bool:
-        """Count a clean forwarded message; returns True if now trusted."""
+        """Count a clean forwarded message; returns True if now trusted.
+
+        Clean count alone no longer confers trust: the account must also
+        be at least PROBATION_MIN_TRUST_AGE_HOURS old in the guard, so a
+        bait account cannot send a burst of clean messages and pitch
+        minutes later. Owner release/reply still trusts instantly.
+        """
         with self._lock:
             record = self._user_locked(user_id)
             record["clean_count"] = int(record.get("clean_count") or 0) + 1
-            if record["clean_count"] >= settings.PROBATION_CLEAN_MESSAGES_TO_TRUST:
+            first_seen = float(record.get("first_seen") or self.clock())
+            record.setdefault("first_seen", first_seen)
+            age_hours = (self.clock() - first_seen) / 3600
+            if (
+                record["clean_count"] >= settings.PROBATION_CLEAN_MESSAGES_TO_TRUST
+                and age_hours >= settings.PROBATION_MIN_TRUST_AGE_HOURS
+            ):
                 record["trusted"] = True
             trusted = bool(record["trusted"])
             self._save_locked()
             return trusted
 
     # ---------- first-contact verification ----------
+
+    def _new_challenge_locked(self, record: dict[str, Any], attempts: int = 0) -> dict[str, Any]:
+        a, b = random.randint(2, 9), random.randint(2, 9)
+        correct = a + b
+        options = {correct}
+        while len(options) < 4:
+            options.add(correct + random.choice([-3, -2, -1, 1, 2, 3]))
+        challenge = {
+            "question": f"{a} + {b} = ?",
+            "options": sorted(options),
+            "correct": correct,
+            "attempts": attempts,
+            "created_at": self.clock(),
+        }
+        record["challenge"] = challenge
+        self._count_locked("challenges_issued")
+        return challenge
 
     def start_challenge(self, user_id: int) -> dict[str, Any]:
         """Create (or reuse a fresh) arithmetic challenge for a stranger."""
@@ -148,34 +202,40 @@ class AbuseGuard:
             now = self.clock()
             if existing and now - float(existing.get("created_at") or 0) < settings.VERIFICATION_TTL_SECONDS:
                 return existing
-            a, b = random.randint(2, 9), random.randint(2, 9)
-            correct = a + b
-            options = {correct}
-            while len(options) < 3:
-                options.add(correct + random.choice([-3, -2, -1, 1, 2, 3]))
-            challenge = {
-                "question": f"{a} + {b} = ?",
-                "options": sorted(options),
-                "correct": correct,
-                "attempts": 0,
-                "created_at": now,
-            }
-            record["challenge"] = challenge
-            self._count_locked("challenges_issued")
+            challenge = self._new_challenge_locked(record)
             self._save_locked()
             return challenge
 
     def answer_challenge(self, user_id: int, answer: int) -> str:
-        """Return 'verified', 'wrong', 'expired' or 'locked' (too many tries)."""
+        """Return 'verified', 'wrong', 'too_fast', 'expired' or 'locked'.
+
+        Answers tapped within VERIFICATION_MIN_ANSWER_SECONDS of the
+        challenge being issued look automated (production spammers solved
+        in seconds): the attempt is counted and a fresh challenge issued,
+        but no strike is recorded for a first too-fast answer — the
+        caller only strikes on 'locked'.
+        """
         with self._lock:
             record = self._user_locked(user_id)
             challenge = record.get("challenge")
             if not challenge:
                 return "expired"
-            if self.clock() - float(challenge.get("created_at") or 0) > settings.VERIFICATION_TTL_SECONDS:
+            elapsed = self.clock() - float(challenge.get("created_at") or 0)
+            if elapsed > settings.VERIFICATION_TTL_SECONDS:
                 record["challenge"] = None
                 self._save_locked()
                 return "expired"
+            if elapsed < settings.VERIFICATION_MIN_ANSWER_SECONDS:
+                attempts = int(challenge.get("attempts") or 0) + 1
+                self._count_locked("challenges_too_fast")
+                if attempts >= settings.VERIFICATION_MAX_ATTEMPTS:
+                    record["challenge"] = None
+                    self._save_locked()
+                    return "locked"
+                self._new_challenge_locked(record, attempts=attempts)
+                self._save_locked()
+                log.info("abuse_guard decision=challenge_too_fast user_id=%s", user_id)
+                return "too_fast"
             if int(answer) == int(challenge.get("correct")):
                 record["verified"] = True
                 record["challenge"] = None
@@ -274,6 +334,40 @@ class AbuseGuard:
 
     # ---------- decision ----------
 
+    def _first_contact_hold(self, user_id: int) -> bool:
+        """True while a new stranger's first message(s) await owner review.
+
+        Exempt: trusted users, grandfathered pre-guard contacts, and
+        anyone already forwarded to the owner before this layer existed
+        (clean_count > 0) — old contacts are never suddenly quarantined.
+        A verified stranger who has never reached the owner is held even
+        if they verified before the feature shipped. While a first-contact
+        item is pending, later messages are held too, so a bait-then-pitch
+        sequence cannot slip the pitch through; owner dismiss resolves the
+        item and normal probation resumes.
+        """
+        if not settings.ENABLE_FIRST_CONTACT_QUARANTINE:
+            return False
+        if settings.FIRST_CONTACT_QUARANTINE_MESSAGES <= 0:
+            return False
+        with self._lock:
+            record = self._data["users"].get(str(user_id)) or {}
+            if record.get("trusted") or record.get("grandfathered"):
+                return False
+            if int(record.get("clean_count") or 0) > 0:
+                return False
+            pending_first = any(
+                item.get("status") == "pending"
+                and item.get("user_id") == user_id
+                and str(item.get("reason") or "").startswith("first_contact")
+                for item in self._data["quarantine"]
+            )
+            if pending_first:
+                return True
+            return int(record.get("first_contact_quarantined") or 0) < (
+                settings.FIRST_CONTACT_QUARANTINE_MESSAGES
+            )
+
     def decide_private(
         self,
         *,
@@ -289,6 +383,8 @@ class AbuseGuard:
             return "drop", f"spam score {score} >= {settings.SPAM_DROP_SCORE}"
         if score >= settings.SPAM_QUARANTINE_SCORE:
             return "quarantine", f"spam score {score} >= {settings.SPAM_QUARANTINE_SCORE}"
+        if self._first_contact_hold(user_id):
+            return "quarantine", "first_contact: first message from new stranger held for owner review"
         if settings.STRICT_STRANGER_CONTENT and not self.is_trusted(user_id):
             if has_link:
                 return "quarantine", "link from untrusted user"
@@ -350,6 +446,12 @@ class AbuseGuard:
             items.insert(0, item)
             self._data["quarantine"] = items[: settings.QUARANTINE_MAX_ITEMS]
             self._count_locked("quarantined")
+            if str(reason or "").startswith("first_contact"):
+                record = self._user_locked(user_id)
+                record["first_contact_quarantined"] = (
+                    int(record.get("first_contact_quarantined") or 0) + 1
+                )
+                self._count_locked("first_contact_quarantined")
             self._save_locked()
             log.info(
                 "abuse_guard decision=quarantine user_id=%s score=%s signals=%s reason=%s",

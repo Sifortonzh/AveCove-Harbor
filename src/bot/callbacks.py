@@ -316,6 +316,25 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 )
             except Exception:  # noqa: BLE001
                 pass
+        elif result == "too_fast":
+            # Re-issue a fresh challenge; no strike for a first fast tap.
+            challenge = abuse_guard.start_challenge(user_id)
+            keyboard = InlineKeyboardMarkup(
+                [[
+                    InlineKeyboardButton(str(option), callback_data=f"verify:{option}")
+                    for option in challenge["options"]
+                ]]
+            )
+            await query.answer("点得太快啦，换一题慢慢来 🌿", show_alert=True)
+            try:
+                await query.edit_message_text(
+                    "🌿 你好，我是 Wanatring。第一次联系需要做个简单确认，"
+                    f"避免广告骚扰打扰主人：\n\n{challenge['question']}\n\n"
+                    "点对答案后，再把你想说的话发给我就好。",
+                    reply_markup=keyboard,
+                )
+            except Exception:  # noqa: BLE001
+                pass
         elif result == "locked":
             if abuse_guard.add_strike(user_id, "verification_failed"):
                 blacklist.ban_user(user_id)

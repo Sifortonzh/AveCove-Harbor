@@ -760,9 +760,18 @@ class AIAgent:
             }
 
         system_prompt = (
-            "You are Atrioly's Service Desk AI. Analyze this private message.\n"
+            "You are Atrioly's Service Desk AI. Analyze this private message from a stranger.\n"
             "Classify category as one of: membership_sharing, general_chat, support, billing, other.\n"
             "Generate 1-3 short tags and one concise admin-facing summary.\n"
+            "Set is_spam=true for any promotional or bait intent, even when it opens with a "
+            "friendly greeting or small talk before the pitch: advertising-space/招商 offers, "
+            "traffic or ranking boosts, gambling/betting （博彩/体育娱乐/首存返利）, "
+            "part-time job /刷单/兼职赚钱， loans, crypto or investment solicitation, "
+            "urgency bait （跑马圈地/名额有限/先到先得 used as a sales hook), "
+            "or steering the owner to another account, group, link or platform （引流）.\n"
+            "A genuine inquiry about membership sharing, price, availability or support is "
+            "NOT spam, even if brief or informal. When the message is mainly a pitch with a "
+            "greeting wrapper, it is spam.\n"
             "Return JSON: {\"is_spam\": bool, \"category\": str, \"tags\": [str], \"summary\": str}"
         )
 

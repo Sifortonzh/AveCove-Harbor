@@ -753,11 +753,13 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             blacklist.ban_user(user.id)
         return  # silent: replying would amplify a flood
 
-    # Grandfather known contacts from before the guard existed.
-    if not abuse_guard.is_verified(user.id):
-        known = private_contacts.get(user.id) or {}
-        if int(known.get("message_count") or 0) >= 1 and known.get("last_category") != "spam":
-            abuse_guard.mark_verified(user.id)
+    # Grandfather known contacts from before the guard existed. This also
+    # exempts them from first-contact quarantine even if they verified
+    # under the guard but never actually reached the owner.
+    known = private_contacts.get(user.id) or {}
+    if int(known.get("message_count") or 0) >= 1 and known.get("last_category") != "spam":
+        if not abuse_guard.is_trusted(user.id) and not abuse_guard.is_grandfathered(user.id):
+            abuse_guard.mark_grandfathered(user.id)
 
     if settings.ENABLE_STRANGER_VERIFICATION and not abuse_guard.is_verified(user.id):
         abuse_guard.count("unverified_blocked")
@@ -810,14 +812,27 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             reason=reason,
             digest=digest,
         )
+        # High-score quarantine earns a strike; link/media/first-contact
+        # holds do not (they may be legitimate).
+        if score >= settings.SPAM_QUARANTINE_SCORE and abuse_guard.add_strike(
+            user.id, "quarantine_spam_score"
+        ):
+            blacklist.ban_user(user.id)
         await maybe_send_quarantine_digest(context)
         now = _time.monotonic()
-        if now - float(context.user_data.get("quarantine_ack_at") or 0) >= 3600:
+        ack_at = context.user_data.get("quarantine_ack_at")
+        if ack_at is None or now - float(ack_at) >= 3600:
             context.user_data["quarantine_ack_at"] = now
-            await msg.reply_text(
-                "✅ 已收到。带链接或媒体的留言会先经主人确认，"
-                "确认后我会第一时间递过去，请稍等 🌿"
-            )
+            if reason.startswith("first_contact"):
+                await msg.reply_text(
+                    "✅ 已收到。第一次留言会先经主人确认，"
+                    "确认后我会第一时间递过去，请稍等 🌿"
+                )
+            else:
+                await msg.reply_text(
+                    "✅ 已收到。带链接或媒体的留言会先经主人确认，"
+                    "确认后我会第一时间递过去，请稍等 🌿"
+                )
         return
 
     if not abuse_guard.check_forward_quota():
@@ -847,15 +862,12 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         }
 
     values = _private_thread_values(update, analysis)
-    private_contacts.upsert_from_user(
-        user,
-        category=values["category"],
-        priority=values["priority"],
-        summary=values["summary_raw"],
-    )
 
-    # AI-flagged but heuristic-clean: quarantine for owner judgement
-    # instead of striking on a model opinion alone.
+    # AI-flagged but heuristic-clean: quarantine for owner judgement and
+    # record a strike (production: AI caught a pitch from a bait account
+    # that had auto-earned trust; strikes stayed 0 and it could repeat).
+    # The contact is only upserted after this check, so an AI-spam sender
+    # never becomes a grandfathered "known contact".
     if analysis.get("is_spam"):
         abuse_guard.quarantine_add(
             user_id=user.id,
@@ -869,8 +881,17 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             reason="AI classified as spam",
             digest=digest,
         )
+        if abuse_guard.add_strike(user.id, "ai_spam"):
+            blacklist.ban_user(user.id)
         await maybe_send_quarantine_digest(context)
         return
+
+    private_contacts.upsert_from_user(
+        user,
+        category=values["category"],
+        priority=values["priority"],
+        summary=values["summary_raw"],
+    )
 
     header, _ = build_private_service_card(update, analysis)
 

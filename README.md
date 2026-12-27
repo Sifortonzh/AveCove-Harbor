@@ -151,13 +151,14 @@ If no override exists, the system automatically uses `.env` defaults.
 Wanatring can serve as a private-message service desk for non-owner users.
 
 1. A non-owner user sends a private message to the bot.
-2. **First-contact verification**: unknown users must answer a one-tap arithmetic check. Until then nothing is forwarded and no AI is called. Contacts known from before the guard existed are grandfathered.
-3. **Probation**: newly verified users can send plain text, but links, media and forwarded messages are quarantined for owner review until trusted (owner release/reply, `/trust <uid>`, or `PROBATION_CLEAN_MESSAGES_TO_TRUST` clean messages).
-4. **Score tiers**: heuristic spam score maps to allow / quarantine (`SPAM_QUARANTINE_SCORE`) / drop (`SPAM_DROP_SCORE`), with obfuscation-resistant matching, duplicate and cross-account campaign suppression, and per-user hourly quotas.
-5. Allowed messages are analyzed, categorized and forwarded as a private admin card; the sender receives a warm delivery confirmation.
-6. The owner can reply to the forwarded message; Wanatring relays it back and marks the sender trusted.
+2. **First-contact verification**: unknown users must answer a one-tap arithmetic check (4 options; answers tapped in under `VERIFICATION_MIN_ANSWER_SECONDS` are re-challenged as automated). Until then nothing is forwarded and no AI is called. Contacts known from before the guard existed are grandfathered.
+3. **First-contact quarantine**: the first message(s) from a newly verified stranger (`FIRST_CONTACT_QUARANTINE_MESSAGES`, default 1) are held for owner review instead of forwarded, since spammers pitch immediately after verifying. While one is pending, later messages are held too; release trusts instantly, dismiss resumes probation. Grandfathered contacts and users already forwarded before this layer are exempt.
+4. **Probation**: links, media and forwarded messages are quarantined for owner review until trusted (owner release/reply, `/trust <uid>`, or `PROBATION_CLEAN_MESSAGES_TO_TRUST` clean messages over at least `PROBATION_MIN_TRUST_AGE_HOURS`).
+5. **Score tiers**: heuristic spam score maps to allow / quarantine (`SPAM_QUARANTINE_SCORE`) / drop (`SPAM_DROP_SCORE`), with obfuscation-resistant matching, duplicate and cross-account campaign suppression, and per-user hourly quotas.
+6. Allowed messages are analyzed, categorized and forwarded as a private admin card; the sender receives a warm delivery confirmation.
+7. The owner can reply to the forwarded message; Wanatring relays it back and marks the sender trusted.
 
-Blocked and quarantined messages no longer alert the owner one by one. With the default `SPAM_ALERT_MODE=digest`, the owner gets a batched summary and can review items with `/quarantine` (release / ban / dismiss per item) and check interception counters with `/guardstats`. Set `SPAM_ALERT_MODE=immediate` for the legacy per-event alert, or `off` for silence. Strikes from drops, failed verification and flooding auto-ban at `MAX_STRIKES` when `ENABLE_AUTO_BAN` is on.
+Blocked and quarantined messages no longer alert the owner one by one. With the default `SPAM_ALERT_MODE=digest`, the owner gets a batched summary and can review items with `/quarantine` (release / ban / dismiss per item) and check interception counters with `/guardstats`. Set `SPAM_ALERT_MODE=immediate` for the legacy per-event alert, or `off` for silence. Strikes from drops, failed verification, flooding, high-score quarantine and AI-classified spam auto-ban at `MAX_STRIKES` when `ENABLE_AUTO_BAN` is on.
 
 Current private admin cards include:
 
