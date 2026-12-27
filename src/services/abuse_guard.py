@@ -5,10 +5,13 @@ Layers, cheapest first (all before any AI call or owner notification):
 1. First-contact verification - an unknown user must answer a one-tap
    arithmetic challenge (4 options; sub-3-second answers are re-challenged
    as automated). Until then nothing is forwarded and no AI runs.
-2. First-contact quarantine - the first message(s) from a newly verified
-   stranger are held for owner review, because production spammers pitch
-   seconds after verifying. Grandfathered known contacts and users who
-   were already forwarded before this layer existed are exempt.
+2. Intent verification + first-contact quarantine - a newly verified
+   stranger states in one sentence why they are contacting the owner.
+   Genuine, specific intent forwards immediately; promotional, evasive
+   or AI-unverifiable intent is held in quarantine for owner review,
+   because production spammers pitch seconds after verifying.
+   Grandfathered known contacts and users who were already forwarded
+   before this layer existed are exempt from both.
 3. Probation - links, media and forwarded messages are quarantined for
    owner review until the user is trusted (owner release/reply, or enough
    clean messages over at least the minimum probation age).
@@ -108,6 +111,10 @@ class AbuseGuard:
                 # .get() with a safe default, so old state loads unchanged.
                 "grandfathered": False,
                 "first_contact_quarantined": 0,
+                # Intent verification bookkeeping (same .get() rule).
+                "intent_verified": False,
+                "intent_attempts": 0,
+                "intent_state": None,
             },
         )
 
@@ -147,6 +154,81 @@ class AbuseGuard:
 
     def mark_trusted(self, user_id: int) -> None:
         self.mark_verified(user_id, trusted=True)
+        with self._lock:
+            record = self._user_locked(user_id)
+            record["intent_verified"] = True
+            record["intent_state"] = "passed"
+            self._save_locked()
+
+    # ---------- intent verification ----------
+
+    def _intent_exempt_locked(self, record: dict[str, Any]) -> bool:
+        return bool(
+            record.get("trusted")
+            or record.get("grandfathered")
+            or record.get("intent_verified")
+            or int(record.get("clean_count") or 0) > 0
+        )
+
+    def needs_intent(self, user_id: int) -> bool:
+        """True while a verified stranger still owes an intent sentence."""
+        if not settings.ENABLE_INTENT_VERIFICATION:
+            return False
+        with self._lock:
+            record = self._data["users"].get(str(user_id)) or {}
+            if not record.get("verified") or self._intent_exempt_locked(record):
+                return False
+            return int(record.get("intent_attempts") or 0) < settings.INTENT_MAX_ATTEMPTS
+
+    def intent_exhausted(self, user_id: int) -> bool:
+        """True after failed intent attempts: quarantine path from here."""
+        if not settings.ENABLE_INTENT_VERIFICATION:
+            return False
+        with self._lock:
+            record = self._data["users"].get(str(user_id)) or {}
+            if not record.get("verified") or self._intent_exempt_locked(record):
+                return False
+            return int(record.get("intent_attempts") or 0) >= settings.INTENT_MAX_ATTEMPTS
+
+    def is_intent_verified(self, user_id: int) -> bool:
+        with self._lock:
+            record = self._data["users"].get(str(user_id)) or {}
+            return bool(record.get("intent_verified"))
+
+    def intent_awaiting(self, user_id: int) -> bool:
+        with self._lock:
+            record = self._data["users"].get(str(user_id)) or {}
+            return record.get("intent_state") == "awaiting"
+
+    def begin_intent(self, user_id: int) -> bool:
+        """Mark that the next text message is the intent answer."""
+        if not self.needs_intent(user_id):
+            return False
+        with self._lock:
+            record = self._user_locked(user_id)
+            if record.get("intent_state") != "awaiting":
+                record["intent_state"] = "awaiting"
+                self._count_locked("intent_prompts")
+                self._save_locked()
+            return True
+
+    def record_intent_result(self, user_id: int, verdict: str) -> None:
+        """Consume one intent attempt. verdict: genuine|promotional|generic|error."""
+        with self._lock:
+            record = self._user_locked(user_id)
+            record["intent_attempts"] = int(record.get("intent_attempts") or 0) + 1
+            if verdict == "genuine":
+                record["intent_verified"] = True
+                record["intent_state"] = "passed"
+                self._count_locked("intent_passed")
+            else:
+                record["intent_state"] = "failed"
+                self._count_locked(f"intent_failed_{verdict}")
+            self._save_locked()
+            log.info(
+                "abuse_guard decision=intent_%s user_id=%s attempts=%s",
+                verdict, user_id, record["intent_attempts"],
+            )
 
     def mark_grandfathered(self, user_id: int) -> None:
         """Exempt a pre-guard known contact from first-contact quarantine."""
@@ -350,19 +432,30 @@ class AbuseGuard:
             return False
         if settings.FIRST_CONTACT_QUARANTINE_MESSAGES <= 0:
             return False
+        # Intent verification replaces the wait for genuine strangers:
+        # while an intent sentence is still owed the handler prompts for
+        # it instead of holding; once intent passes there is no hold.
+        # Failed/exhausted intent falls back to this quarantine hold.
+        if self.needs_intent(user_id):
+            return False
+        exhausted = self.intent_exhausted(user_id)
         with self._lock:
             record = self._data["users"].get(str(user_id)) or {}
             if record.get("trusted") or record.get("grandfathered"):
+                return False
+            if record.get("intent_verified"):
                 return False
             if int(record.get("clean_count") or 0) > 0:
                 return False
             pending_first = any(
                 item.get("status") == "pending"
                 and item.get("user_id") == user_id
-                and str(item.get("reason") or "").startswith("first_contact")
+                and str(item.get("reason") or "").startswith(("first_contact", "intent_"))
                 for item in self._data["quarantine"]
             )
             if pending_first:
+                return True
+            if exhausted:
                 return True
             return int(record.get("first_contact_quarantined") or 0) < (
                 settings.FIRST_CONTACT_QUARANTINE_MESSAGES
@@ -515,6 +608,9 @@ class AbuseGuard:
                 "known_users": len(users),
                 "verified_users": sum(1 for u in users.values() if u.get("verified")),
                 "trusted_users": sum(1 for u in users.values() if u.get("trusted")),
+                "intent_verified_users": sum(
+                    1 for u in users.values() if u.get("intent_verified")
+                ),
                 "quarantine_pending": sum(
                     1 for i in self._data["quarantine"] if i.get("status") == "pending"
                 ),

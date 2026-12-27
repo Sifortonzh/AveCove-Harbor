@@ -116,6 +116,17 @@ class Settings(BaseSettings):
     # feature (clean_count > 0) are exempt.
     ENABLE_FIRST_CONTACT_QUARANTINE: bool = True
     FIRST_CONTACT_QUARANTINE_MESSAGES: int = Field(default=1, ge=0)
+    # Intent verification: instead of making every genuine stranger wait
+    # for the owner to clear first-contact quarantine, a newly verified
+    # stranger states in one sentence why they are contacting the owner.
+    # A genuine, specific intent is forwarded immediately (probation
+    # still applies to links/media); promotional or evasive/generic
+    # intent falls back to quarantine. AI failure also falls back to
+    # quarantine — never auto-forward. Attempts are capped so spammers
+    # cannot probe the filter repeatedly.
+    ENABLE_INTENT_VERIFICATION: bool = True
+    INTENT_MAX_ATTEMPTS: int = Field(default=1, ge=1)
+    INTENT_MIN_LENGTH: int = Field(default=6, ge=1)
     # After verification a user is on probation: links / media / forwards are
     # quarantined for owner review until trusted (owner release/reply, or
     # this many clean forwarded messages spread over at least the minimum
@@ -135,7 +146,7 @@ class Settings(BaseSettings):
     # digest (batched, default) | immediate (legacy per-event) | off
     SPAM_ALERT_MODE: str = "digest"
     QUARANTINE_DIGEST_MIN_ITEMS: int = Field(default=10, ge=1)
-    QUARANTINE_DIGEST_INTERVAL_HOURS: float = Field(default=6.0, gt=0)
+    QUARANTINE_DIGEST_INTERVAL_HOURS: float = Field(default=1.0, gt=0)
     QUARANTINE_MAX_ITEMS: int = Field(default=200, ge=10)
 
     # Radar
@@ -571,6 +582,9 @@ class Settings(BaseSettings):
             "stranger_verification": self.ENABLE_STRANGER_VERIFICATION,
             "first_contact_quarantine": self.ENABLE_FIRST_CONTACT_QUARANTINE,
             "first_contact_quarantine_messages": self.FIRST_CONTACT_QUARANTINE_MESSAGES,
+            "intent_verification": self.ENABLE_INTENT_VERIFICATION,
+            "intent_max_attempts": self.INTENT_MAX_ATTEMPTS,
+            "quarantine_digest_interval_hours": self.QUARANTINE_DIGEST_INTERVAL_HOURS,
             "probation_clean_messages_to_trust": self.PROBATION_CLEAN_MESSAGES_TO_TRUST,
             "probation_min_trust_age_hours": self.PROBATION_MIN_TRUST_AGE_HOURS,
             "strict_stranger_content": self.STRICT_STRANGER_CONTENT,

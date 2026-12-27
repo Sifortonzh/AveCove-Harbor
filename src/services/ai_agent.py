@@ -797,6 +797,57 @@ class AIAgent:
             "summary": str(result.get("summary") or "No summary."),
         }
 
+    async def judge_intent(self, text: str) -> Dict[str, Any]:
+        """Judge a stranger's one-sentence statement of intent.
+
+        Returns verdict genuine | promotional | generic, plus the usual
+        private-message classification fields so a pass can forward
+        without a second AI call. Any failure returns verdict "error";
+        the caller must fall back to quarantine, never auto-forward.
+        """
+        provider_chain = self._resolve_provider_chain()
+        if not any(self._has_provider_client(item) for item in provider_chain):
+            return {"verdict": "error", "error": "No API key configured"}
+
+        system_prompt = (
+            "A stranger contacting a private bot owner was asked to state, in one "
+            "sentence, why they are contacting the owner. Judge that sentence.\n"
+            "verdict=genuine: a real person with a specific, concrete matter — a "
+            "question, request, context or detail only someone with an actual "
+            "reason would write (e.g. asking about membership sharing price or "
+            "availability, a support issue, how they know the owner, a specific "
+            "topic they want to discuss). Brief and informal is fine if specific.\n"
+            "verdict=promotional: advertising, 招商/引流， gambling, part-time "
+            "job/刷单， loans, crypto/investment solicitation, urgency bait, or "
+            "steering the owner to another account/group/link/platform — even "
+            "wrapped in a friendly greeting.\n"
+            "verdict=generic: evasive or content-free （你好/在吗/想认识一下/"
+            "有事商量/聊聊 with no substance), refusing to say what it is about, "
+            "or text that could be pasted to anyone unchanged.\n"
+            "Also classify category as one of: membership_sharing, general_chat, "
+            "support, billing, other; 1-3 short tags; one concise admin summary.\n"
+            "Return JSON: {\"verdict\": str, \"category\": str, \"tags\": [str], "
+            "\"summary\": str}"
+        )
+        result = await self._call_gpt(system_prompt, text, task="private")
+        if not isinstance(result, dict) or "error" in result:
+            error = (result or {}).get("error", "empty AI result")
+            log.error("AI intent judgement failed: %s", error)
+            return {"verdict": "error", "error": str(error)}
+        verdict = str(result.get("verdict") or "").strip().lower()
+        if verdict not in {"genuine", "promotional", "generic"}:
+            return {"verdict": "error", "error": f"invalid verdict: {verdict!r}"}
+        tags = result.get("tags") or []
+        if not isinstance(tags, list):
+            tags = [str(tags)]
+        return {
+            "verdict": verdict,
+            "is_spam": verdict == "promotional",
+            "category": str(result.get("category") or "other"),
+            "tags": [str(tag) for tag in tags[:3]],
+            "summary": str(result.get("summary") or text[:120]),
+        }
+
     # ========== Owner Intent (todo / reminder / days / annis) ==========
 
     async def analyze_owner_intent(self, text: str) -> Dict[str, Any]:

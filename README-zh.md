@@ -172,7 +172,7 @@ Wanatring 可以充当私聊消息桥：
 
 1. 非 Owner 用户私聊 Bot。
 2. **首次接触验证**：陌生人先点选一道简单算术题（4 个选项；`VERIFICATION_MIN_ANSWER_SECONDS` 内秒答视为自动化并重新出题），确认前不转发、不调用 AI。守卫上线前已知的联系人自动放行验证。
-3. **首条隔离**：刚验证的陌生人第一条消息（`FIRST_CONTACT_QUARANTINE_MESSAGES`，默认 1）先进入隔离区等 Owner 审阅，待处理期间后续消息一并隔离；放行即成为可信，忽略则恢复观察期。老联系人与此前已成功转发过的用户豁免。
+3. **意图验证 + 首条隔离**：刚验证的陌生人先用一句话说明来意（`ENABLE_INTENT_VERIFICATION`，`INTENT_MAX_ATTEMPTS` 默认 1 次）。真人且具体的事由立即转发，不用等 Owner 审阅；推广、空泛敷衍或 AI 不可用时回退首条隔离（`FIRST_CONTACT_QUARANTINE_MESSAGES`，默认 1），待处理期间后续消息一并隔离；放行即成为可信，忽略则恢复观察期。老联系人与此前已成功转发过的用户豁免。隔离摘要默认每小时一批（`QUARANTINE_DIGEST_INTERVAL_HOURS=1`）。
 4. **观察期**：带链接、媒体或转发消息先进入隔离区，等 Owner 放行/回复、`/trust <uid>`，或累计 `PROBATION_CLEAN_MESSAGES_TO_TRUST` 条干净消息且账号年龄达到 `PROBATION_MIN_TRUST_AGE_HOURS` 后成为可信用户。
 5. **分级处置**：垃圾评分分 allow / 隔离（`SPAM_QUARANTINE_SCORE`）/ 直接丢弃（`SPAM_DROP_SCORE`），并有混淆写法识别、重复内容与跨账号同文案抑制、每小时配额。
 6. 通过的消息才做 AI 分析并生成私聊服务台卡片转发给 Owner，用户收到送达确认。

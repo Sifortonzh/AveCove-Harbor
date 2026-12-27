@@ -148,7 +148,9 @@ class GuardUnitTests(unittest.TestCase):
             self.assertTrue(guard.is_trusted(200))
 
     def test_first_contact_quarantine_and_release_path(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        # Intent verification off: these pin the quarantine-only path.
+        with patch.object(settings, "ENABLE_INTENT_VERIFICATION", False), \
+                tempfile.TemporaryDirectory() as tmp:
             guard = make_guard(tmp)
             guard.mark_verified(200)
             base = dict(user_id=200, score=0, has_link=False, has_media=False,
@@ -173,7 +175,9 @@ class GuardUnitTests(unittest.TestCase):
             )
 
     def test_first_contact_dismiss_resumes_probation(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        # Intent verification off: these pin the quarantine-only path.
+        with patch.object(settings, "ENABLE_INTENT_VERIFICATION", False), \
+                tempfile.TemporaryDirectory() as tmp:
             guard = make_guard(tmp)
             guard.mark_verified(200)
             base = dict(user_id=200, score=0, has_link=False, has_media=False,
@@ -210,7 +214,10 @@ class GuardUnitTests(unittest.TestCase):
     def test_old_state_without_new_fields_loads(self):
         import json
 
-        with tempfile.TemporaryDirectory() as tmp:
+        # Intent verification off: pins the quarantine-only path; the
+        # record also lacks intent fields and must load via .get().
+        with patch.object(settings, "ENABLE_INTENT_VERIFICATION", False), \
+                tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "guard.json"
             path.write_text(json.dumps({
                 "users": {
@@ -232,6 +239,9 @@ class GuardUnitTests(unittest.TestCase):
             self.assertEqual(
                 guard.decide_private(user_id=201, **base)[0], "quarantine"
             )
+        # With intent on, the pre-intent record simply owes a sentence.
+        self.assertTrue(guard.needs_intent(201))
+        self.assertFalse(guard.needs_intent(200))
 
     def test_duplicate_and_campaign_suppression(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -319,6 +329,7 @@ class PrivateFlowTests(unittest.IsolatedAsyncioTestCase):
                 user_data={},
             )
             with patch.object(handlers, "abuse_guard", guard), \
+                 patch.object(settings, "ENABLE_INTENT_VERIFICATION", False), \
                  patch.object(handlers.agent, "analyze_private_message", new_callable=AsyncMock) as ai, \
                  patch("telegram.Message.reply_text", new_callable=AsyncMock):
                 await handlers.handle_private_message(
@@ -341,6 +352,7 @@ class PrivateFlowTests(unittest.IsolatedAsyncioTestCase):
                 user_data={},
             )
             with patch.object(handlers, "abuse_guard", guard), \
+                 patch.object(settings, "ENABLE_INTENT_VERIFICATION", False), \
                  patch.object(handlers.agent, "analyze_private_message", new_callable=AsyncMock) as ai, \
                  patch("telegram.Message.reply_text", new_callable=AsyncMock) as reply:
                 await handlers.handle_private_message(private_update(9004), context)
@@ -418,6 +430,168 @@ class PrivateFlowTests(unittest.IsolatedAsyncioTestCase):
                 await handlers.handle_private_message(private_update(9003), context)
             context.bot.forward_message.assert_awaited()
             self.assertEqual(guard.stats()["counters"].get("forwarded"), 1)
+
+
+class IntentGuardUnitTests(unittest.TestCase):
+    def test_intent_lifecycle_and_exemptions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = make_guard(tmp)
+            guard.mark_verified(300)
+            self.assertTrue(guard.needs_intent(300))
+            self.assertTrue(guard.begin_intent(300))
+            self.assertTrue(guard.intent_awaiting(300))
+            guard.record_intent_result(300, "genuine")
+            self.assertTrue(guard.is_intent_verified(300))
+            self.assertFalse(guard.needs_intent(300))
+            # No first-contact hold after intent passes.
+            decision, _ = guard.decide_private(
+                user_id=300, score=0, has_link=False, has_media=False,
+                is_forwarded=False, text_length=10,
+            )
+            self.assertEqual(decision, "allow")
+            # Probation still holds links until trusted.
+            decision, _ = guard.decide_private(
+                user_id=300, score=0, has_link=True, has_media=False,
+                is_forwarded=False, text_length=10,
+            )
+            self.assertEqual(decision, "quarantine")
+
+            guard.mark_grandfathered(301)
+            self.assertFalse(guard.needs_intent(301))
+            guard.mark_trusted(302)
+            self.assertFalse(guard.needs_intent(302))
+            self.assertTrue(guard.is_intent_verified(302))
+
+    def test_intent_failure_exhausts_and_holds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = make_guard(tmp)
+            guard.mark_verified(303)
+            guard.begin_intent(303)
+            guard.record_intent_result(303, "generic")
+            self.assertFalse(guard.needs_intent(303))
+            self.assertTrue(guard.intent_exhausted(303))
+            decision, reason = guard.decide_private(
+                user_id=303, score=0, has_link=False, has_media=False,
+                is_forwarded=False, text_length=10,
+            )
+            self.assertEqual(decision, "quarantine")
+            self.assertTrue(reason.startswith("first_contact"))
+
+    def test_digest_interval_default_one_hour(self):
+        self.assertEqual(settings.QUARANTINE_DIGEST_INTERVAL_HOURS, 1.0)
+
+
+class IntentFlowTests(unittest.IsolatedAsyncioTestCase):
+    def _context(self):
+        header = SimpleNamespace(message_id=500, edit_reply_markup=AsyncMock())
+        return SimpleNamespace(
+            bot=SimpleNamespace(
+                send_message=AsyncMock(return_value=header),
+                forward_message=AsyncMock(return_value=SimpleNamespace(message_id=501)),
+            ),
+            user_data={},
+        )
+
+    async def _run(self, guard, user_id, text, intent_result):
+        from src.bot import handlers
+
+        context = self._context()
+        with patch.object(handlers, "abuse_guard", guard), \
+             patch.object(handlers.agent, "judge_intent",
+                          new_callable=AsyncMock, return_value=intent_result) as judge, \
+             patch.object(handlers.agent, "analyze_private_message",
+                          new_callable=AsyncMock) as analyze, \
+             patch("telegram.Message.reply_text", new_callable=AsyncMock) as reply:
+            await handlers.handle_private_message(private_update(user_id, text), context)
+        return context, judge, analyze, reply
+
+    async def test_prompt_then_genuine_intent_forwards_immediately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = make_guard(tmp)
+            guard.mark_verified(9101)
+            # First message triggers the intent prompt, nothing forwarded.
+            context, judge, _, reply = await self._run(
+                guard, 9101, "你好", {"verdict": "genuine"}
+            )
+            judge.assert_not_awaited()
+            context.bot.forward_message.assert_not_awaited()
+            self.assertTrue(guard.intent_awaiting(9101))
+            # Specific intent answer: AI genuine -> forwarded at once,
+            # no first-contact quarantine, no second AI classification.
+            context, judge, analyze, _ = await self._run(
+                guard, 9101, "想问一下合租还有没有位置，预算大概多少",
+                {"verdict": "genuine", "category": "membership_sharing",
+                 "tags": ["合租"], "summary": "咨询合租位置"},
+            )
+            judge.assert_awaited_once()
+            analyze.assert_not_awaited()
+            context.bot.forward_message.assert_awaited()
+            self.assertEqual(guard.quarantine_pending(), [])
+            self.assertTrue(guard.is_intent_verified(9101))
+
+    async def test_promotional_intent_quarantined_with_strike(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = make_guard(tmp)
+            guard.mark_verified(9102)
+            guard.begin_intent(9102)
+            context, _, _, _ = await self._run(
+                guard, 9102, "老哥有个赚钱项目想跟你合作了解一下稳赚不赔",
+                {"verdict": "promotional"},
+            )
+            context.bot.forward_message.assert_not_awaited()
+            pending = guard.quarantine_pending()
+            self.assertEqual(len(pending), 1)
+            self.assertTrue(pending[0]["reason"].startswith("intent_promotional"))
+            self.assertEqual(guard.strike_count(9102), 1)
+            self.assertTrue(guard.intent_exhausted(9102))
+
+    async def test_generic_intent_quarantined_without_strike_or_ai(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = make_guard(tmp)
+            guard.mark_verified(9103)
+            guard.begin_intent(9103)
+            context, judge, _, _ = await self._run(
+                guard, 9103, "有事商量", {"verdict": "genuine"}
+            )
+            judge.assert_not_awaited()  # heuristic generic check first
+            context.bot.forward_message.assert_not_awaited()
+            self.assertEqual(len(guard.quarantine_pending()), 1)
+            self.assertEqual(guard.strike_count(9103), 0)
+
+    async def test_ai_failure_falls_back_to_quarantine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = make_guard(tmp)
+            guard.mark_verified(9104)
+            guard.begin_intent(9104)
+            context, _, _, _ = await self._run(
+                guard, 9104, "我是上次活动认识你的，想问下周聚会还办吗",
+                {"verdict": "error", "error": "provider down"},
+            )
+            context.bot.forward_message.assert_not_awaited()
+            pending = guard.quarantine_pending()
+            self.assertEqual(len(pending), 1)
+            self.assertIn("intent check unavailable", pending[0]["reason"])
+            self.assertEqual(guard.strike_count(9104), 0)
+
+    async def test_grandfathered_skips_intent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = make_guard(tmp)
+            guard.mark_grandfathered(9105)
+            from src.bot import handlers
+
+            context = self._context()
+            analysis = {"is_spam": False, "category": "general", "summary": "咨询"}
+            with patch.object(handlers, "abuse_guard", guard), \
+                 patch.object(handlers.agent, "judge_intent",
+                              new_callable=AsyncMock) as judge, \
+                 patch.object(handlers.agent, "analyze_private_message",
+                              new_callable=AsyncMock, return_value=analysis), \
+                 patch("telegram.Message.reply_text", new_callable=AsyncMock):
+                await handlers.handle_private_message(
+                    private_update(9105, "你好，想咨询合租"), context
+                )
+            judge.assert_not_awaited()
+            context.bot.forward_message.assert_awaited()
 
 
 if __name__ == "__main__":

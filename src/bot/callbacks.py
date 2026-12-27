@@ -309,11 +309,16 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         result = abuse_guard.answer_challenge(user_id, answer)
         if result == "verified":
             await query.answer("✅ 确认成功！")
-            try:
-                await query.edit_message_text(
+            if abuse_guard.begin_intent(user_id):
+                from src.bot.handlers import INTENT_PROMPT
+                text = "✅ 确认成功，谢谢你。\n\n" + INTENT_PROMPT
+            else:
+                text = (
                     "✅ 确认成功，谢谢你。现在把想说的话发给我，"
                     "我会安静地递给主人 📨"
                 )
+            try:
+                await query.edit_message_text(text)
             except Exception:  # noqa: BLE001
                 pass
         elif result == "too_fast":

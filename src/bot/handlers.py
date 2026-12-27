@@ -460,6 +460,39 @@ async def send_verification_prompt(update: Update, context: ContextTypes.DEFAULT
     )
 
 
+INTENT_PROMPT = (
+    "🌿 谢谢你。为了不让广告骚扰打扰主人，第一次留言请用一句话告诉我："
+    "你找主人有什么事？\n\n"
+    "比如「想问一下合租还有没有位置」这样具体一点就好，"
+    "我确认后马上递过去，不用久等 📨"
+)
+
+_GENERIC_INTENT_PHRASES = {
+    "你好", "您好", "在吗", "在么", "hi", "hello", "hey",
+    "想认识一下", "认识一下", "交个朋友", "加个好友",
+    "有事商量", "有事找你", "有事", "聊聊", "聊一下",
+    "方便聊聊吗", "在不在", "有人吗", "打扰一下", "不好意思打扰了",
+}
+
+
+def _is_generic_intent(text: str) -> bool:
+    normalized = re.sub(r"[\s，。！？、,.!?~～…·:：;；'\"]+", "", (text or "").lower())
+    return (
+        len(normalized) < settings.INTENT_MIN_LENGTH
+        or normalized in _GENERIC_INTENT_PHRASES
+    )
+
+
+async def send_intent_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Ask a verified stranger for a one-sentence statement of intent."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg:
+        return
+    if abuse_guard.begin_intent(user.id):
+        await msg.reply_text(INTENT_PROMPT)
+
+
 async def maybe_send_quarantine_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Batched owner summary instead of one alert per harassment attempt."""
     if not abuse_guard.digest_due():
@@ -783,6 +816,101 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
             blacklist.ban_user(user.id)
         return
 
+    # Intent verification: a newly verified stranger states in one
+    # sentence why they are here. Genuine + specific forwards right away
+    # (probation still applies below); promotional/evasive intent, or
+    # AI being unavailable, falls back to first-contact quarantine.
+    pre_analysis = None
+    if abuse_guard.needs_intent(user.id):
+        if not abuse_guard.intent_awaiting(user.id):
+            await send_intent_prompt(update, context)
+            return
+        if meta["has_media"] or meta["is_forwarded"] or has_link or not text.strip():
+            # Not an intent sentence; don't consume the attempt.
+            await msg.reply_text(
+                "🌿 先用文字一句话告诉我你找主人有什么事就好，"
+                "链接和图片可以确认后再发。"
+            )
+            return
+        if score >= settings.SPAM_DROP_SCORE:
+            abuse_guard.record_intent_result(user.id, "promotional")
+            await _auto_block_spam_sender(update, context, spam_result, text)
+            return
+
+        async def _intent_quarantine(verdict: str, reason: str, *, strike: bool) -> None:
+            abuse_guard.record_intent_result(user.id, verdict)
+            abuse_guard.quarantine_add(
+                user_id=user.id,
+                user_name=user.full_name or "Unknown",
+                username=user.username,
+                chat_id=msg.chat_id,
+                message_id=msg.message_id,
+                preview=text,
+                score=score,
+                signals=list(spam_result.get("signals") or []),
+                reason=reason,
+                digest=digest,
+            )
+            if strike and abuse_guard.add_strike(user.id, "intent_promotional"):
+                blacklist.ban_user(user.id)
+            await maybe_send_quarantine_digest(context)
+            await msg.reply_text(
+                "✅ 已收到。第一次留言会先经主人确认，"
+                "确认后我会第一时间递过去，请稍等 🌿"
+            )
+
+        if score >= settings.SPAM_QUARANTINE_SCORE:
+            await _intent_quarantine(
+                "promotional",
+                "intent_promotional: high heuristic spam score",
+                strike=True,
+            )
+            return
+        if _is_generic_intent(text):
+            await _intent_quarantine(
+                "generic",
+                "first_contact: intent too generic to verify",
+                strike=False,
+            )
+            return
+        if settings.ENABLE_AI_FILTER:
+            intent_result = await agent.judge_intent(text)
+        else:
+            intent_result = {"verdict": "error", "error": "AI filter disabled"}
+        verdict = str(intent_result.get("verdict") or "error")
+        if verdict == "genuine":
+            abuse_guard.record_intent_result(user.id, "genuine")
+            pre_analysis = {
+                "is_spam": False,
+                "category": intent_result.get("category") or "general",
+                "tags": intent_result.get("tags") or [],
+                "summary": intent_result.get("summary") or text[:120],
+            }
+            # Fall through: probation/score/forward flow below applies,
+            # but first-contact hold no longer does.
+        elif verdict == "promotional":
+            await _intent_quarantine(
+                "promotional",
+                "intent_promotional: AI judged intent promotional",
+                strike=True,
+            )
+            return
+        elif verdict == "generic":
+            await _intent_quarantine(
+                "generic",
+                "first_contact: AI judged intent generic/evasive",
+                strike=False,
+            )
+            return
+        else:
+            # AI unavailable/failed: quarantine, never auto-forward.
+            await _intent_quarantine(
+                "error",
+                "first_contact: intent check unavailable",
+                strike=False,
+            )
+            return
+
     decision, reason = abuse_guard.decide_private(
         user_id=user.id,
         score=score,
@@ -823,7 +951,7 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         ack_at = context.user_data.get("quarantine_ack_at")
         if ack_at is None or now - float(ack_at) >= 3600:
             context.user_data["quarantine_ack_at"] = now
-            if reason.startswith("first_contact"):
+            if reason.startswith(("first_contact", "intent_")):
                 await msg.reply_text(
                     "✅ 已收到。第一次留言会先经主人确认，"
                     "确认后我会第一时间递过去，请稍等 🌿"
@@ -851,8 +979,11 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
         await maybe_send_quarantine_digest(context)
         return
 
-    # AI classification only for allowed, sufficiently long text.
-    if settings.ENABLE_AI_FILTER and len(text) >= settings.MIN_TEXT_LENGTH_FOR_AI:
+    # AI classification only for allowed, sufficiently long text. A
+    # passed intent judgement already classified this message.
+    if pre_analysis is not None:
+        analysis = pre_analysis
+    elif settings.ENABLE_AI_FILTER and len(text) >= settings.MIN_TEXT_LENGTH_FOR_AI:
         analysis = await agent.analyze_private_message(text)
     else:
         analysis = {
