@@ -22,7 +22,7 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return
     for nodeid, when, detail in _failures:
-        flat = detail[:900].replace("%", "%25").replace("\n", "%0A")
+        flat = detail[-900:].replace("%", "%25").replace("\n", "%0A")
         terminalreporter.write_line(f"::error title={nodeid} ({when})::{flat}")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path and _failures:
