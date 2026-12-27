@@ -441,8 +441,10 @@ async def send_verification_prompt(update: Update, context: ContextTypes.DEFAULT
     if not user or not msg:
         return
     now = _time.monotonic()
-    last = float(context.user_data.get("verify_prompt_at") or 0)
-    if now - last < 60:
+    last = context.user_data.get("verify_prompt_at")
+    # None means never prompted; monotonic() can be < 60 on a fresh
+    # machine (CI runners), so 0 is not a safe sentinel here.
+    if last is not None and now - float(last) < 60:
         return
     context.user_data["verify_prompt_at"] = now
     challenge = abuse_guard.start_challenge(user.id)

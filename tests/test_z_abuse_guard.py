@@ -318,6 +318,23 @@ class PrivateFlowTests(unittest.IsolatedAsyncioTestCase):
             reply.assert_awaited()  # verification prompt
             self.assertFalse(guard.is_verified(9001))
 
+    async def test_verification_prompt_on_fresh_monotonic_clock(self):
+        # CI runners boot fresh: monotonic() < 60 must not throttle the
+        # very first prompt (0 is not a safe "never prompted" sentinel).
+        from src.bot import handlers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = make_guard(tmp)
+            context = SimpleNamespace(
+                bot=SimpleNamespace(send_message=AsyncMock(), forward_message=AsyncMock()),
+                user_data={},
+            )
+            with patch.object(handlers, "abuse_guard", guard), \
+                 patch.object(handlers._time, "monotonic", return_value=10.0), \
+                 patch("telegram.Message.reply_text", new_callable=AsyncMock) as reply:
+                await handlers.handle_private_message(private_update(9011), context)
+            reply.assert_awaited()
+
     async def test_verified_probation_link_is_quarantined_not_forwarded(self):
         from src.bot import handlers
 
