@@ -440,8 +440,12 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await safe_reply(update, f"✅ Mode switched to: **{new_mode.upper()}**")
 
 
-def render_chat_id_text(chat: Any) -> str:
-    """Render the current chat identity for owner-only /chatid."""
+def render_chat_id_text(chat: Any, message: Any = None) -> str:
+    """Render the current chat identity for owner-only /chatid.
+
+    When invoked inside a forum topic, also surface the message_thread_id
+    so pushes can be routed into that topic.
+    """
     if chat is None:
         return "拿不到当前会话信息。"
     lines = ["🧭 当前会话", f"Chat ID: {chat.id}", f"类型: {getattr(chat, 'type', '') or 'unknown'}"]
@@ -451,7 +455,17 @@ def render_chat_id_text(chat: Any) -> str:
     username = getattr(chat, "username", None)
     if username:
         lines.append(f"公开名: @{username}")
-    lines.append("把 Chat ID 填进 91Porny 空间的「推送·防护」即可推到这个群。")
+    thread_id = getattr(message, "message_thread_id", None) if message is not None else None
+    if thread_id:
+        lines.append(f"话题 ID (message_thread_id): {thread_id}")
+        lines.append(
+            "把 Chat ID 和话题 ID 一起填进 91Porny 空间的「推送·防护」，"
+            "推送就会发进这个话题。"
+        )
+    else:
+        lines.append("把 Chat ID 填进 91Porny 空间的「推送·防护」即可推到这个群。")
+        if getattr(chat, "is_forum", None):
+            lines.append("这是话题群：在目标话题里发 /chatid 可拿到话题 ID，推送能指定话题。")
     return "\n".join(lines)
 
 
@@ -459,7 +473,11 @@ async def cmd_chatid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     """Owner-only: reply with this chat's id (for wiring group pushes)."""
     if not await require_owner(update, "chatid"):
         return
-    await safe_reply(update, render_chat_id_text(update.effective_chat), parse_mode=None)
+    await safe_reply(
+        update,
+        render_chat_id_text(update.effective_chat, update.effective_message),
+        parse_mode=None,
+    )
 
 
 async def cmd_ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

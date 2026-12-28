@@ -31,3 +31,30 @@ def test_render_chat_id_text_for_group():
 
 def test_render_chat_id_text_without_chat():
     assert "拿不到" in render_chat_id_text(None)
+
+
+def test_render_chat_id_text_inside_topic():
+    chat = SimpleNamespace(
+        id=-1001234567890,
+        type="supergroup",
+        title="珍藏小群",
+        username=None,
+        is_forum=True,
+    )
+    message = SimpleNamespace(message_thread_id=42)
+    text = render_chat_id_text(chat, message)
+    assert "Chat ID: -1001234567890" in text
+    assert "话题 ID (message_thread_id): 42" in text
+
+
+def test_render_chat_id_text_forum_without_topic():
+    chat = SimpleNamespace(
+        id=-1001234567890,
+        type="supergroup",
+        title="珍藏小群",
+        username=None,
+        is_forum=True,
+    )
+    text = render_chat_id_text(chat, SimpleNamespace(message_thread_id=None))
+    assert "话题 ID (message_thread_id)" not in text
+    assert "目标话题里发 /chatid" in text
