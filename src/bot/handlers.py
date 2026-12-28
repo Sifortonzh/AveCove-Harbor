@@ -561,7 +561,8 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
     # --- DEBUG LOG: Message Receipt ---
     log.info(
         f"📩 GROUP MSG RECEIVED | Group: '{chat_title}' | "
-        f"User: {user.full_name} | Text: '{text[:50]}...'"
+        f"Chat ID: {update.effective_chat.id if update.effective_chat else 'unknown'} | "
+        f"User: {user.full_name if user else 'unknown'} | Text: '{text[:50]}...'"
     )
 
     # --- 1. Zero-Cost Safety Check ---

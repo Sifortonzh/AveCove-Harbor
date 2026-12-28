@@ -159,6 +159,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "`/inbox` - Show open private threads\n"
         "`/spamlog` - Show recent spam blocks\n"
         "`/listall` - List all stored tasks\n"
+        "`/chatid` - Show this chat's ID (group push wiring)\n"
     )
 
     public_commands = (
@@ -437,6 +438,28 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     state_manager.set_mode(user_id, new_mode)
     log.info("User %s switched mode to %s.", user_id, new_mode)
     await safe_reply(update, f"✅ Mode switched to: **{new_mode.upper()}**")
+
+
+def render_chat_id_text(chat: Any) -> str:
+    """Render the current chat identity for owner-only /chatid."""
+    if chat is None:
+        return "拿不到当前会话信息。"
+    lines = ["🧭 当前会话", f"Chat ID: {chat.id}", f"类型: {getattr(chat, 'type', '') or 'unknown'}"]
+    title = getattr(chat, "title", None)
+    if title:
+        lines.append(f"群名: {title}")
+    username = getattr(chat, "username", None)
+    if username:
+        lines.append(f"公开名: @{username}")
+    lines.append("把 Chat ID 填进 91Porny 空间的「推送·防护」即可推到这个群。")
+    return "\n".join(lines)
+
+
+async def cmd_chatid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only: reply with this chat's id (for wiring group pushes)."""
+    if not await require_owner(update, "chatid"):
+        return
+    await safe_reply(update, render_chat_id_text(update.effective_chat), parse_mode=None)
 
 
 async def cmd_ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
